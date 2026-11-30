@@ -164,22 +164,6 @@ wb-archive/             WorkBuddy 会话归档
 *.log                   投递与调试日志
 ```
 
-## 开发与发布
-
-维护者发布新版本的流程：
-
-1. 在源码目录执行 `powershell -ExecutionPolicy Bypass -File .\build.ps1`，产出 `AgentHub.exe` 和 `AgentHubMcp.exe`。
-2. 打包以下内容为 zip：
-   - `AgentHub.exe`
-   - `AgentHubMcp.exe`（已内嵌 SKILL.md）
-   - `install.ps1`
-   - `agents.example.json`
-   - `README.md`
-   - `LICENSE`
-   - `skills/`（运行时可选，保留便于查看与二次分发）
-   - `docs/`
-3. 上传到 GitHub Releases，命名 `AgentHub-v<version>-win-x64.zip`。
-
 ## 许可
 
 本项目基于 MIT 协议开源，详见 [LICENSE](LICENSE)。
