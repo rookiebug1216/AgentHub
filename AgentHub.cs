@@ -1250,12 +1250,16 @@ namespace AgentHub
             return IntPtr.Zero;
         }
 
+        public bool ProcAlive;     // 进程是否在跑（定时器刷新）：在线状态以此为准
+        public bool LaunchedByUs;  // 本次是由工作台点击启动的（用来认领它派生/转交出来的进程）
         public int Status
         {
             get
             {
-                if (Starting) return 2;
                 if (Hwnd != IntPtr.Zero && N.IsWindow(Hwnd)) return 1;
+                // 进程活着就算在线：手动添加的启动器、窗口还没接上的情况也不该显示成灰色
+                if (ProcAlive) return 1;
+                if (Starting) return 2;
                 return 0;
             }
         }
@@ -3235,6 +3239,7 @@ namespace AgentHub
         string cfgPath;
         DateTime lastBusScan = DateTime.MinValue;
         DateTime lastAutoBind = DateTime.MinValue;
+        DateTime lastAliveScan = DateTime.MinValue;
 
         int Px(int v) { return (int)Math.Round(v * S); }
 
@@ -5131,6 +5136,7 @@ namespace AgentHub
                 a.Starting = true;
                 a.StartPid = p != null ? p.Id : 0;
                 a.StartAt = DateTime.Now;
+                a.LaunchedByUs = true;   // 这次是点击工作台启动的，之后出现的窗口进程都算我们的
                 // 记下这次启动的进程；顺手清掉已经退出的旧 pid，避免 pid 复用误判
                 for (int i = a.Mine.Count - 1; i >= 0; i--) if (!AliveProc(a.Mine[i])) a.Mine.RemoveAt(i);
                 if (a.StartPid > 0 && !a.Mine.Contains(a.StartPid)) a.Mine.Add(a.StartPid);
@@ -5410,6 +5416,30 @@ namespace AgentHub
             catch { return false; }
         }
 
+        // 判断某个 Agent 的客户端进程是否活着：绑定的 pid、本程序拉起的 pid、进程名、同安装目录进程，任意命中即可
+        static bool AgentRunning(AgentRuntime a)
+        {
+            if (a.Pid > 0 && AliveProc(a.Pid)) return true;
+            for (int i = 0; i < a.Mine.Count; i++)
+                if (AliveProc(a.Mine[i])) return true;
+            string bn = ProcOf(a.Cfg);
+            if (bn.Length > 0 && AnyAlive(bn)) return true;
+            // 手动添加时配置的可能是启动器/别的 exe：同安装目录下有进程在跑也算在线
+            if (string.IsNullOrEmpty(a.Cfg.exe)) return false;
+            try
+            {
+                int me = Process.GetCurrentProcess().Id;
+                Process[] ps = Process.GetProcesses();
+                for (int i = 0; i < ps.Length; i++)
+                {
+                    if (ps[i].Id == me) continue;
+                    if (NearExe(a.Cfg, ps[i].Id)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         // 换档案前必须让客户端彻底退出，否则目录被占用
         bool QuitClientForSwitch(AgentRuntime a)
         {
@@ -5541,7 +5571,7 @@ namespace AgentHub
             int hh = w.Rect.Bottom - w.Rect.Top;
             if (!force && (ww < Px(320) || hh < Px(220))) return;
             a.Pid = w.Pid;
-            MarkMine(a, w.Pid);   // 手动选窗口 / 自动找回时，同样记住“这是本程序拉起的进程”
+            ClaimWindowProc(a, w.Pid);   // 手动选窗口 / 自动找回时，同样记住“这是本程序拉起的进程”
             DockWin d = a.Add(w.H);
             a.Hwnd = w.H;
             a.Detached = false;
@@ -5807,6 +5837,16 @@ namespace AgentHub
         void OnTick(object sender, EventArgs e)
         {
             bool dirty = false;
+            // 每 2 秒刷新一次“进程是否在跑”：圆点在线状态以进程为准，而不是只看窗口有没有接上
+            if ((DateTime.Now - lastAliveScan).TotalSeconds >= 2)
+            {
+                lastAliveScan = DateTime.Now;
+                for (int i = 0; i < rt.Count; i++)
+                {
+                    bool v = AgentRunning(rt[i]);
+                    if (v != rt[i].ProcAlive) { rt[i].ProcAlive = v; dirty = true; }
+                }
+            }
             // 每 3 秒扫一次总线未读，刷新标签角标（目录很小，代价可忽略）
             if ((DateTime.Now - lastBusScan).TotalSeconds >= 3)
             {
@@ -6257,7 +6297,8 @@ namespace AgentHub
             DockWin d = a.Add(w.H);
             bool keepTraeTarget = IsTrae(a) && a.Hwnd != IntPtr.Zero && N.IsWindow(a.Hwnd);
             if (!keepTraeTarget) a.Pid = w.Pid;
-            MarkMine(a, w.Pid);   // 启动器派生的真实界面进程也记进来，退出宿主时一并关闭
+            ClaimWindowProc(a, w.Pid);   // 认领这次启动派生出来的进程，退出宿主时一并关闭
+            a.Starting = false;   // 扫到并接管了窗口，就不该一直显示“启动中”
             LearnClass(a, w.Cls);
             SaveCfg();
             d.WasMin = N.IsIconic(w.H);
@@ -6366,7 +6407,20 @@ namespace AgentHub
                 }
             }
             for (int i = 0; i < killWait.Count; i++) CloseWindowsOfPid(killWait[i]);
-            if (killWait.Count > 0) WaitOrKill(killWait);
+            List<int> left = killWait.Count > 0 ? WaitOrKill(killWait) : new List<int>();
+            if (left.Count > 0)
+            {
+                List<string> names = new List<string>();
+                for (int i = 0; i < left.Count; i++)
+                {
+                    string n = ProcNameOfPid(left[i]);
+                    if (n.Length > 0 && !names.Contains(n)) names.Add(n);
+                }
+                MessageBox.Show(this,
+                    "有客户端没能关闭：" + string.Join("、", names.ToArray()) + "\r\n\r\n"
+                    + "如果它是以管理员身份运行的，AgentHub 也需要以管理员身份运行，才能关闭它。",
+                    "关闭客户端");
+            }
             base.OnFormClosing(e);
         }
 
@@ -6398,6 +6452,20 @@ namespace AgentHub
             catch { }
         }
 
+        // 点击工作台启动后，客户端可能把窗口交给已存在/派生出来的进程（单实例、启动器），
+        // 这类进程的启动时间早于 StartAt，时间判断认不到；只要本次是我们发起的启动，就一律认领。
+        static void ClaimWindowProc(AgentRuntime a, int pid)
+        {
+            if (pid <= 0) return;
+            if (a.LaunchedByUs)
+            {
+                if (!a.Mine.Contains(pid)) a.Mine.Add(pid);
+                a.LaunchedByUs = false;
+                return;
+            }
+            MarkMine(a, pid);
+        }
+
         // 给某个进程的所有顶层窗口发关闭消息（不依赖窗口有没有被接管）
         static void CloseWindowsOfPid(int pid)
         {
@@ -6422,23 +6490,33 @@ namespace AgentHub
             return found;
         }
 
-        // 等它们自己退出；只是缩到托盘（窗口都没了进程还在）的直接结束进程
-        static void WaitOrKill(List<int> pids)
+        // 等它们自己退出；超过时限还没退的直接结束进程（由宿主拉起的客户端应当随宿主一起关闭）
+        static List<int> WaitOrKill(List<int> pids)
         {
+            List<int> left = new List<int>();
             DateTime t0 = DateTime.Now;
             while ((DateTime.Now - t0).TotalMilliseconds < 2500)
             {
                 bool allDead = true;
                 for (int i = 0; i < pids.Count; i++) if (AliveProc(pids[i])) { allDead = false; break; }
-                if (allDead) return;
+                if (allDead) return left;
                 System.Threading.Thread.Sleep(30);
             }
             for (int i = 0; i < pids.Count; i++)
             {
                 if (!AliveProc(pids[i])) continue;
-                if (HasVisibleWin(pids[i])) continue;   // 还留着可见窗口，多半是确认框，交给用户
                 try { Process.GetProcessById(pids[i]).Kill(); } catch { }
             }
+            DateTime t1 = DateTime.Now;
+            while ((DateTime.Now - t1).TotalMilliseconds < 1500)
+            {
+                bool allDead = true;
+                for (int i = 0; i < pids.Count; i++) if (AliveProc(pids[i])) { allDead = false; break; }
+                if (allDead) return left;
+                System.Threading.Thread.Sleep(30);
+            }
+            for (int i = 0; i < pids.Count; i++) if (AliveProc(pids[i])) left.Add(pids[i]);
+            return left;
         }
 
         protected override void OnShown(EventArgs e)
