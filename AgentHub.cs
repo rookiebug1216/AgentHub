@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
 // 编译：csc /target:winexe /win32manifest:app.manifest ...
 using System;
 using System.Collections;
@@ -5541,6 +5541,7 @@ namespace AgentHub
             int hh = w.Rect.Bottom - w.Rect.Top;
             if (!force && (ww < Px(320) || hh < Px(220))) return;
             a.Pid = w.Pid;
+            MarkMine(a, w.Pid);   // 手动选窗口 / 自动找回时，同样记住“这是本程序拉起的进程”
             DockWin d = a.Add(w.H);
             a.Hwnd = w.H;
             a.Detached = false;
@@ -6256,6 +6257,7 @@ namespace AgentHub
             DockWin d = a.Add(w.H);
             bool keepTraeTarget = IsTrae(a) && a.Hwnd != IntPtr.Zero && N.IsWindow(a.Hwnd);
             if (!keepTraeTarget) a.Pid = w.Pid;
+            MarkMine(a, w.Pid);   // 启动器派生的真实界面进程也记进来，退出宿主时一并关闭
             LearnClass(a, w.Cls);
             SaveCfg();
             d.WasMin = N.IsIconic(w.H);
@@ -6349,16 +6351,21 @@ namespace AgentHub
                     if (!N.IsWindow(d.H)) continue;
                     if (mine)
                     {
-                        // 宿主拉起来的客户端：跟宿主一起关
                         if (!killWait.Contains(pid)) killWait.Add(pid);
-                        N.PostMessage(d.H, N.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                     }
                     else if (!a.Detached)
                     {
                         N.ShowWindow(d.H, N.SW_SHOW);
                     }
                 }
+                // 只要进程是本程序拉起来的，即使窗口没被接管 / 已藏到托盘，也要跟着宿主一起关
+                for (int m = 0; m < a.Mine.Count; m++)
+                {
+                    int pid = a.Mine[m];
+                    if (AliveProc(pid) && !killWait.Contains(pid)) killWait.Add(pid);
+                }
             }
+            for (int i = 0; i < killWait.Count; i++) CloseWindowsOfPid(killWait[i]);
             if (killWait.Count > 0) WaitOrKill(killWait);
             base.OnFormClosing(e);
         }
@@ -6382,12 +6389,25 @@ namespace AgentHub
         static void MarkMine(AgentRuntime a, int pid)
         {
             if (pid <= 0 || a.Mine.Contains(pid)) return;
+            if (a.StartAt == DateTime.MinValue) return;   // 没由本程序启动过，绝不认领
             try
             {
                 DateTime t = Process.GetProcessById(pid).StartTime;
                 if (t.AddSeconds(2) >= a.StartAt) a.Mine.Add(pid);
             }
             catch { }
+        }
+
+        // 给某个进程的所有顶层窗口发关闭消息（不依赖窗口有没有被接管）
+        static void CloseWindowsOfPid(int pid)
+        {
+            if (pid <= 0) return;
+            N.EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (PidOfWin(h) != pid) return true;
+                N.PostMessage(h, N.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }, IntPtr.Zero);
         }
 
         static bool HasVisibleWin(int pid)
