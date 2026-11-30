@@ -53,6 +53,28 @@ namespace AgentHub
             return (int)p;
         }
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder buf, ref int size);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+        // 取进程的真实 exe 路径（用受限权限查询，管理员进程也能读到路径，MainModule 未必行）
+        public static string ExeOfPid(int pid)
+        {
+            IntPtr h = OpenProcess(0x1000, false, pid);
+            if (h != IntPtr.Zero)
+            {
+                try
+                {
+                    int n = 1024;
+                    StringBuilder sb = new StringBuilder(n);
+                    if (QueryFullProcessImageName(h, 0, sb, ref n)) return sb.ToString(0, n);
+                }
+                catch { }
+                finally { CloseHandle(h); }
+            }
+            try { return System.Diagnostics.Process.GetProcessById(pid).MainModule.FileName; }
+            catch { return ""; }
+        }
 
         public const int HWND_BOTTOM = 1;
         public const int SW_RESTORE_ = 9;
@@ -5558,6 +5580,18 @@ namespace AgentHub
                 }
                 catch { }
             }
+            // 配置里是启动器/旧 exe 时，同安装目录下的主程序也要列出来
+            try
+            {
+                Process[] procs = Process.GetProcesses();
+                for (int i = 0; i < procs.Length; i++)
+                {
+                    int id = procs[i].Id;
+                    if (pids.Contains(id)) continue;
+                    if (NearExe(a.Cfg, id)) pids.Add(id);
+                }
+            }
+            catch { }
 
             List<WinInfo> all = new List<WinInfo>();
             HashSet<IntPtr> seen = new HashSet<IntPtr>();
@@ -5577,10 +5611,40 @@ namespace AgentHub
 
             if (all.Count == 0)
             {
-                MessageBox.Show(this,
-                    "没找到 " + a.Cfg.name + " 的窗口。\r\n\r\n先确认它已经启动，并且没有隐藏到托盘。",
-                    "选择窗口");
-                return;
+                // 最后兜底：连进程都没对上时，把所有可见顶层窗口列出来，由用户自己认。
+                // 手动添加选错 exe、客户端换了安装位置，都能靠这一步救回来。
+                int me = Process.GetCurrentProcess().Id;
+                N.EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    if (h == Handle || seen.Contains(h)) return true;
+                    if (!N.IsWindowVisible(h)) return true;
+                    int pid = PidOfWin(h);
+                    if (pid <= 0 || pid == me) return true;
+                    string cls = ClsOf(h);
+                    if (IsJunkWindowClass(cls)) return true;
+                    N.RECT r = new N.RECT();
+                    if (!N.GetWindowRect(h, out r)) return true;
+                    if (r.Right - r.Left < 120 || r.Bottom - r.Top < 80) return true;
+                    StringBuilder tb = new StringBuilder(300);
+                    if (N.GetWindowText(h, tb, 300) == 0) return true;
+                    WinInfo w = new WinInfo();
+                    w.H = h;
+                    w.Pid = pid;
+                    w.Cls = cls;
+                    w.Rect = r;
+                    w.Visible = true;
+                    w.Title = tb.ToString();
+                    seen.Add(h);
+                    all.Add(w);
+                    return true;
+                }, IntPtr.Zero);
+                if (all.Count == 0)
+                {
+                    MessageBox.Show(this,
+                        "没找到 " + a.Cfg.name + " 的窗口。\r\n\r\n先确认它已经启动，并且没有隐藏到托盘。",
+                        "选择窗口");
+                    return;
+                }
             }
 
             all.Sort(delegate(WinInfo x, WinInfo y) { return Area(y).CompareTo(Area(x)); });
@@ -5599,6 +5663,8 @@ namespace AgentHub
                 WinInfo target = w;
                 it.Click += delegate
                 {
+                    // 用户手选就是最可靠的答案：把真实 exe 和进程名记下来，下次自动就能认
+                    LearnFromWindow(a, target);
                     Bind(a, target, true);
                     if (agent_active(a)) ShowWindow_(a);
                     bar.Invalidate();
@@ -5607,6 +5673,20 @@ namespace AgentHub
                 pick.Items.Add(it);
             }
             pick.Show(Cursor.Position);
+        }
+
+        // 手动选定窗口后，把这个窗口所属进程的真实 exe 记进配置，
+        // 之后换机器/重开也能按 exe 或同目录直接自动识别
+        void LearnFromWindow(AgentRuntime a, WinInfo w)
+        {
+            string exe = N.ExeOfPid(w.Pid);
+            if (exe.Length > 0 && File.Exists(exe))
+            {
+                a.Cfg.exe = exe;
+                a.Cfg.procName = Path.GetFileNameWithoutExtension(exe);
+            }
+            LearnClass(a, w.Cls);
+            SaveCfg();
         }
 
         void ApplyStyle(AgentRuntime a, DockWin d)
@@ -5861,6 +5941,34 @@ namespace AgentHub
             catch { return ""; }
         }
 
+        // 手动从文件夹里添加时，容易选到启动器/旧版本 exe，真正的界面由同目录下另一个 exe 创建。
+        // 因此除了进程名，还允许“同一个安装目录”的进程算作这个 Agent。
+        static bool SameInstallDir(string exeA, string exeB)
+        {
+            if (string.IsNullOrEmpty(exeA) || string.IsNullOrEmpty(exeB)) return false;
+            try
+            {
+                string d1 = Path.GetDirectoryName(Path.GetFullPath(exeA));
+                string d2 = Path.GetDirectoryName(Path.GetFullPath(exeB));
+                if (d1 == null || d2 == null) return false;
+                d1 = d1.TrimEnd('\\');
+                d2 = d2.TrimEnd('\\');
+                if (string.Equals(d1, d2, StringComparison.OrdinalIgnoreCase)) return true;
+                // 允许一层子目录：启动器在安装根目录，主程序在 app\ 之类
+                return d1.StartsWith(d2 + "\\", StringComparison.OrdinalIgnoreCase)
+                    || d2.StartsWith(d1 + "\\", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        static bool NearExe(AgentCfg c, int pid)
+        {
+            if (c == null || pid <= 0) return false;
+            string we = N.ExeOfPid(pid);
+            if (we.Length == 0) return false;
+            return SameInstallDir(c.exe, we);
+        }
+
         // ---- 扫描用的廉价工具：不分配字符串、不查 MainModule ----
         static readonly StringBuilder scanBuf = new StringBuilder(256);
         const string CHROME_PREFIX = "Chrome_WidgetWin";
@@ -5945,8 +6053,9 @@ namespace AgentHub
         {
             if (pid > 0 && a.Pid == pid) return true;
             string bn = ExeBase(a.Cfg);
-            if (bn.Length == 0) return false;
-            return string.Equals(bn, PidName(pid), StringComparison.OrdinalIgnoreCase);
+            if (bn.Length > 0 && string.Equals(bn, PidName(pid), StringComparison.OrdinalIgnoreCase)) return true;
+            // 手动添加时选到的是启动器：同安装目录下的主程序也算这个 Agent
+            return NearExe(a.Cfg, pid);
         }
 
         // 记住这个 agent 的窗口类，之后它再开同类窗口就能自动收编
@@ -5997,9 +6106,19 @@ namespace AgentHub
                 bool byPid = pids.Contains(ip);
                 if (!byPid)
                 {
-                    // 不看类名，按进程名判断是不是已添加的 agent（进程名有缓存，代价很低）
+                    // 先按进程名匹配；手动添加选了启动器/别的 exe 时，允许同安装目录的进程
                     string pn = PidName(ip);
-                    if (pn.Length == 0 || !names.Contains(pn)) return true;
+                    bool nameHit = pn.Length > 0 && names.Contains(pn);
+                    if (!nameHit)
+                    {
+                        bool dirHit = false;
+                        for (int k = 0; k < rt.Count; k++)
+                        {
+                            if (rt[k].Detached) continue;
+                            if (NearExe(rt[k].Cfg, ip)) { dirHit = true; break; }
+                        }
+                        if (!dirHit) return true;
+                    }
                 }
 
                 // owner 是可见窗口 → 这是对话框/附属窗，不收；
@@ -6102,19 +6221,32 @@ namespace AgentHub
             for (int i = 0; i < rt.Count; i++)
                 if (rt[i].Pid == w.Pid && rt[i].Pid != 0) return rt[i];
             string pn = PidName(w.Pid);
-            if (pn.Length == 0) return null;
-            // 按进程名兜底时：先给还没绑过窗口的实例，独立档案实例不参与（避免抢另一个账号的窗口）
+            if (pn.Length > 0)
+            {
+                // 按进程名兜底时：先给还没绑过窗口的实例，独立档案实例不参与（避免抢另一个账号的窗口）
+                for (int i = 0; i < rt.Count; i++)
+                {
+                    if (rt[i].OwnPidOnly || rt[i].Pid > 0) continue;
+                    string bn = ExeBase(rt[i].Cfg);
+                    if (bn.Length > 0 && string.Equals(bn, pn, StringComparison.OrdinalIgnoreCase)) return rt[i];
+                }
+                for (int i = 0; i < rt.Count; i++)
+                {
+                    if (rt[i].OwnPidOnly) continue;
+                    string bn = ExeBase(rt[i].Cfg);
+                    if (bn.Length > 0 && string.Equals(bn, pn, StringComparison.OrdinalIgnoreCase)) return rt[i];
+                }
+            }
+            // 进程名对不上：退回“同一个安装目录”的匹配，覆盖手动添加时选到启动器的情况
             for (int i = 0; i < rt.Count; i++)
             {
                 if (rt[i].OwnPidOnly || rt[i].Pid > 0) continue;
-                string bn = ExeBase(rt[i].Cfg);
-                if (bn.Length > 0 && string.Equals(bn, pn, StringComparison.OrdinalIgnoreCase)) return rt[i];
+                if (NearExe(rt[i].Cfg, w.Pid)) return rt[i];
             }
             for (int i = 0; i < rt.Count; i++)
             {
                 if (rt[i].OwnPidOnly) continue;
-                string bn = ExeBase(rt[i].Cfg);
-                if (bn.Length > 0 && string.Equals(bn, pn, StringComparison.OrdinalIgnoreCase)) return rt[i];
+                if (NearExe(rt[i].Cfg, w.Pid)) return rt[i];
             }
             return null;
         }
