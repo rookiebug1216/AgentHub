@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
 // 编译：csc /target:winexe /win32manifest:app.manifest ...
 using System;
 using System.Collections;
@@ -1219,6 +1219,11 @@ namespace AgentHub
         public HashSet<string> BlockedDeliveryIds = new HashSet<string>();
         public DateTime LastScan = DateTime.MinValue;
         public WinInfo LastFound;
+        // 扫描时已见过的顶层窗口：只有“首次见到”的窗口才可能是切换模式新开的，
+        // 启动恢复时机器上已存在的旧窗口只登记、不允许参与顶替
+        public HashSet<long> SeenHwnds = new HashSet<long>();
+        // 本 Agent 是否已完成第一轮扫描：启动第一轮见到的窗口都视为“历史存量”，不参与顶替
+        public bool SeenFirstRound;
 
         public DockWin Find(IntPtr h)
         {
@@ -5427,6 +5432,23 @@ namespace AgentHub
             return false;
         }
 
+        // 主界面级大窗口：Trae 切换 Agent/IDE 模式时旧窗口不关闭也不隐藏，
+        // 而是同进程新开一个独立大窗口（无 owner、面积与主界面相当）。
+        // 用“独立无 owner + 面积 ≥ 当前绑定窗口的 60%”识别这类窗口，
+        // 临时面板/弹窗达不到这个体量，不会被误认。
+        // 调用前提：w 已通过可信类名检查，且是当前激活标签的窗口
+        bool MainSizedWin(AgentRuntime a, WinInfo w)
+        {
+            // owner 只能是“无”或宿主自己：有其它可见 owner 的是对话框/附属窗
+            if (w.Owner != IntPtr.Zero && w.Owner != Handle) return false;
+            N.RECT cur = new N.RECT();
+            if (a.Hwnd == IntPtr.Zero || !N.GetWindowRect(a.Hwnd, out cur)) return false;
+            long curArea = (long)(cur.Right - cur.Left) * (cur.Bottom - cur.Top);
+            if (curArea <= 0) return false;
+            long newArea = (long)(w.Rect.Right - w.Rect.Left) * (w.Rect.Bottom - w.Rect.Top);
+            return newArea * 10 >= curArea * 6;   // 新窗口面积 ≥ 当前绑定窗口的 60%
+        }
+
         // 判断某个 Agent 的客户端进程是否活着：绑定的 pid、本程序拉起的 pid、进程名、同安装目录进程，任意命中即可
         static bool AgentRunning(AgentRuntime a)
         {
@@ -6193,6 +6215,9 @@ namespace AgentHub
                 AgentRuntime a = FindOwner(w);
                 if (a == null || a.Detached) continue;
                 if (a.Find(w.H) != null) continue;
+                // 登记并判断是否首次见到：顶替只认“刚开出来的新窗口”，
+                // 避免宿主重启恢复时，早已存在的旧大窗口把刚接管的界面又顶掉
+                bool fresh = a.SeenHwnds.Add(w.H.ToInt64());
                 // owner 是可见窗口 → 这是某个界面的附属对话框，不接管
                 if (w.OwnerVisible) continue;
                 bool unbound = a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd);
@@ -6206,17 +6231,20 @@ namespace AgentHub
                 else
                 {
                     // 已绑定主窗口后，默认不收编其它顶层窗口，避免把应用弹出的临时面板藏掉。
-                    // 例外：当前界面的窗口已经不可见（典型是 Trae 切到 Agent 模式后 IDE 窗口被隐藏），
-                    // 这时用可信类名的新窗口顶替，切换后的界面就会落回同一个标签里。
+                    // 例外一：当前界面的窗口已经不可见（应用自己隐藏了旧窗口），可信类名的新窗口顶替。
+                    // 例外二：Trae 切换 Agent/IDE 模式时旧窗口不关闭也不隐藏，而是同进程新开一个
+                    //         主界面级大窗口；运行期新出现的大窗口直接顶替，旧窗口隐藏后保留可切回。
+                    //         启动第一轮（历史存量窗口）不顶替，避免恢复时两个旧大窗口互相争抢。
                     if (active != a) continue;
-                    if (N.IsWindowVisible(a.Hwnd)) continue;
                     if (w.Tool) continue;
                     if (!TrustedCls(a, w.Cls)) continue;
+                    if (N.IsWindowVisible(a.Hwnd) &&
+                        !(fresh && a.SeenFirstRound && IsTrae(a) && MainSizedWin(a, w))) continue;
                 }
                 if (Adopt(a, w, cr, w.Visible)) changed = true;
             }
 
-            // 普通应用自己重新显示旧窗口时可以跟过去；Trae 不自动跟，避免 IDE/其他项目抢走聊天目标
+            // 应用自己重新显示旧窗口时跟过去切换显示
             for (int i = 0; i < rt.Count; i++)
             {
                 AgentRuntime a = rt[i];
@@ -6227,7 +6255,14 @@ namespace AgentHub
                     if (!N.IsWindow(d.H)) continue;
                     if (d.H == a.Hwnd) continue;
                     if (!N.IsWindowVisible(d.H)) continue;
-                    if (IsTrae(a)) N.ShowWindow(d.H, N.SW_HIDE);
+                    if (IsTrae(a))
+                    {
+                        // Trae 主动显示已接管的旧窗口 = 用户切回了那个模式/会话（Trae 会反复 Show）。
+                        // 这里藏回去只会跟 Trae 的显示逻辑打架：窗口每隔几秒闪烁一次，完全没法操作。
+                        // 正在看这个标签就跟随顶替；看别的标签时照旧藏掉（owned 窗口会浮在宿主上）。
+                        if (active == a) SwitchTo(a, d.H);
+                        else N.ShowWindow(d.H, N.SW_HIDE);
+                    }
                     else if (active == a) SwitchTo(a, d.H);
                     else N.ShowWindow(d.H, N.SW_HIDE);   // 藏起来不用整屏重绘
                 }
@@ -6244,6 +6279,11 @@ namespace AgentHub
                     if (!d.Styled || !N.IsWindow(d.H)) continue;
                     if (N.GetOwner(d.H) != Handle) N.SetOwner(d.H, Handle);
                 }
+                // 已见窗口集合里失效的句柄顺手清掉，长期挂机也不会积累
+                if (a.SeenHwnds.Count > 0)
+                    a.SeenHwnds.RemoveWhere(delegate(long h) { return !N.IsWindow((IntPtr)h); });
+                // 第一轮扫描结束：此后才把“首次见到的窗口”当作新开窗口、允许参与顶替
+                a.SeenFirstRound = true;
             }
             return changed;
         }
