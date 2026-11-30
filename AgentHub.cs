@@ -6044,31 +6044,6 @@ namespace AgentHub
             return scanBuf.ToString();
         }
 
-        // 只认“已添加的 agent”，并且类名必须是这个 agent 已知的窗口类
-        bool ClassAllowed(int pid, string cls)
-        {
-            if (cls.Length == 0) return false;
-            for (int i = 0; i < rt.Count; i++)
-            {
-                AgentRuntime a = rt[i];
-                if (a.Detached) continue;
-                if (!BelongsTo(a, pid)) continue;
-                bool chromeCls = cls.StartsWith(CHROME_PREFIX, StringComparison.Ordinal);
-                if (a.Cfg.knownCls != null)
-                {
-                    for (int k = 0; k < a.Cfg.knownCls.Count; k++)
-                    {
-                        string kn = a.Cfg.knownCls[k];
-                        if (string.Equals(kn, cls, StringComparison.Ordinal)) return true;
-                        // Chromium 同一进程里会出现 _0/_1 等不同后缀，按家族放行
-                        if (chromeCls && kn != null && kn.StartsWith(CHROME_PREFIX, StringComparison.Ordinal)) return true;
-                    }
-                }
-                // 还没学到类名的 agent，默认只认 Chromium 系窗口
-                return chromeCls;
-            }
-            return false;
-        }
 
         // 客户端的辅助窗口：输入法、托盘、崩溃上报、消息泵——按类名直接排除，
         // 这样“不看类名收编主窗口”时也不会把这些东西当成主界面
@@ -6219,8 +6194,11 @@ namespace AgentHub
                 }
                 else
                 {
-                    // 已绑定：多出来的新窗口仍要求可信类名，避免把各种浮层也收进来
-                    if (!ClassAllowed(w.Pid, w.Cls)) continue;
+                    // 已绑定主窗口后，不再自动收编其它顶层窗口。
+                    // 应用自己弹出的面板/对话框（Trae 的 Agent 窗口、浏览器弹窗等）如果被我们
+                    // 立刻接管并隐藏，用户看到的就是“点了没反应/切不过去”。
+                    // 需要多窗口时，用右键菜单「这个应用的其他窗口」显式选择。
+                    continue;
                 }
                 if (Adopt(a, w, cr, w.Visible)) changed = true;
             }
