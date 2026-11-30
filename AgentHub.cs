@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
 // 编译：csc /target:winexe /win32manifest:app.manifest ...
 using System;
 using System.Collections;
@@ -124,6 +124,9 @@ namespace AgentHub
         public string Exe = "";
         public N.RECT Rect;
         public bool Visible;
+        public bool Tool;           // WS_EX_TOOLWINDOW（托盘/浮层）
+        public IntPtr Owner;        // 所属窗口
+        public bool OwnerVisible;   // owner 是可见窗口 → 这是对话框，不是主界面
 
         public override string ToString() { return Title; }
     }
@@ -1182,6 +1185,7 @@ namespace AgentHub
         // 独立档案实例：只认“自己启动的那个进程”的窗口，绝不按进程名去抢别的实例的窗口
         public bool OwnPidOnly;
         public bool Detached;
+        public bool StyleWarned;   // 窗口样式改不动时只提醒一次（通常是权限不一致）
         public Bitmap IconBmp;
         public string Note = "";
         public int Unread;   // 总线里这个应用还没读的消息条数（标签角标用）
@@ -3202,6 +3206,7 @@ namespace AgentHub
         TabBar bar;
         Panel content;
         System.Windows.Forms.Timer tick;
+        ContextMenuStrip winPicker;   // 「选择窗口」弹层，持有引用避免被 GC
         AppConfig cfg;
         List<AgentRuntime> rt = new List<AgentRuntime>();
         AgentRuntime active;
@@ -3936,6 +3941,11 @@ namespace AgentHub
                 if (wins.DropDownItems.Count > 0) m.Items.Add(wins);
             }
 
+            ToolStripMenuItem pickWin = new ToolStripMenuItem("选择窗口…（自动没认出来时用）");
+            pickWin.Tag = "\uE8A7";
+            pickWin.Click += delegate { ShowWindowPicker(a); };
+            m.Items.Add(pickWin);
+
             ToolStripMenuItem rebind = new ToolStripMenuItem("刷新绑定");
             rebind.Tag = "\uE72C";
             rebind.Click += delegate
@@ -3945,6 +3955,8 @@ namespace AgentHub
                 a.Hwnd = IntPtr.Zero;
                 WinInfo w = FindWin(a, true);
                 if (w != null) { Bind(a, w); if (agent_active(a)) ShowWindow_(a); }
+                // 进程开着却没找到窗口：不再傻启动（单实例客户端会把它吞掉），改成让用户指认
+                else if (AnyAlive(ProcOf(a.Cfg))) ShowWindowPicker(a);
                 else { a.Hwnd = IntPtr.Zero; Launch(a); }
                 bar.Invalidate();
             };
@@ -5500,12 +5512,12 @@ namespace AgentHub
             bar.Invalidate();
         }
 
-        void Bind(AgentRuntime a, WinInfo w)
+        void Bind(AgentRuntime a, WinInfo w, bool force = false)
         {
-            // 启动图、小面板这类窗口不收，等真正的主界面出来
+            // 启动图、小面板这类窗口不收，等真正的主界面出来；手动指定窗口时跳过这个限制
             int ww = w.Rect.Right - w.Rect.Left;
             int hh = w.Rect.Bottom - w.Rect.Top;
-            if (ww < Px(320) || hh < Px(220)) return;
+            if (!force && (ww < Px(320) || hh < Px(220))) return;
             a.Pid = w.Pid;
             DockWin d = a.Add(w.H);
             a.Hwnd = w.H;
@@ -5529,6 +5541,74 @@ namespace AgentHub
             content.Invalidate();
         }
 
+        // 兜底：自动扫描认不出主窗口时，把这个进程的所有顶层窗口列出来让用户指认。
+        // 换机器、客户端换框架（Tauri/WebView2/WinForms）、改了窗口类名，都能靠这一步接进来。
+        void ShowWindowPicker(AgentRuntime a)
+        {
+            string bn = ProcOf(a.Cfg);
+            List<int> pids = new List<int>();
+            if (a.Pid > 0) pids.Add(a.Pid);
+            if (bn.Length > 0)
+            {
+                try
+                {
+                    Process[] ps = Process.GetProcessesByName(bn);
+                    for (int i = 0; i < ps.Length; i++)
+                        if (!pids.Contains(ps[i].Id)) pids.Add(ps[i].Id);
+                }
+                catch { }
+            }
+
+            List<WinInfo> all = new List<WinInfo>();
+            HashSet<IntPtr> seen = new HashSet<IntPtr>();
+            for (int i = 0; i < pids.Count; i++)
+            {
+                List<WinInfo> ws = Wins.ListByPid(pids[i], true);
+                for (int k = 0; k < ws.Count; k++)
+                {
+                    WinInfo w = ws[k];
+                    if (w.H == Handle || seen.Contains(w.H)) continue;
+                    if (IsJunkWindowClass(w.Cls)) continue;
+                    if (w.Rect.Right - w.Rect.Left < 80 || w.Rect.Bottom - w.Rect.Top < 40) continue;
+                    seen.Add(w.H);
+                    all.Add(w);
+                }
+            }
+
+            if (all.Count == 0)
+            {
+                MessageBox.Show(this,
+                    "没找到 " + a.Cfg.name + " 的窗口。\r\n\r\n先确认它已经启动，并且没有隐藏到托盘。",
+                    "选择窗口");
+                return;
+            }
+
+            all.Sort(delegate(WinInfo x, WinInfo y) { return Area(y).CompareTo(Area(x)); });
+            if (winPicker != null) { winPicker.Dispose(); winPicker = null; }
+            ContextMenuStrip pick = new ContextMenuStrip();
+            winPicker = pick;
+            MenuStyle(pick);
+            for (int i = 0; i < all.Count; i++)
+            {
+                WinInfo w = all[i];
+                string title = w.Title.Length == 0 ? w.Cls : w.Title;
+                if (title.Length > 36) title = title.Substring(0, 36) + "…";
+                string label = (w.Visible ? "" : "（隐藏）") + title + "  ·  " + w.Cls + "  ·  "
+                    + (w.Rect.Right - w.Rect.Left) + "×" + (w.Rect.Bottom - w.Rect.Top);
+                ToolStripMenuItem it = new ToolStripMenuItem(label);
+                WinInfo target = w;
+                it.Click += delegate
+                {
+                    Bind(a, target, true);
+                    if (agent_active(a)) ShowWindow_(a);
+                    bar.Invalidate();
+                    content.Invalidate();
+                };
+                pick.Items.Add(it);
+            }
+            pick.Show(Cursor.Position);
+        }
+
         void ApplyStyle(AgentRuntime a, DockWin d)
         {
             if (d.Styled || !N.IsWindow(d.H)) return;
@@ -5545,6 +5625,19 @@ namespace AgentHub
             // 独立账号窗口同样如此：真正的遮挡源是同一 owned 组里的旧窗口，克隆时已用 HideWindow 收起来
             N.SetOwner(d.H, Handle);
             d.Styled = true;
+
+            // 校验是否真的改成功：客户端以管理员身份运行、而宿主不是时，上面几个调用会静默失败，
+            // 表现就是“标签变绿了但窗口还浮在外面”。这里给出一次明确提示，而不是让用户猜。
+            if (!a.StyleWarned && (N.GetWindowLong(d.H, N.GWL_STYLE) & N.WS_CAPTION) != 0)
+            {
+                a.StyleWarned = true;
+                MessageBox.Show(this,
+                    "找到了 " + a.Cfg.name + " 的窗口，但 Windows 不允许修改它的窗口样式。\r\n\r\n"
+                    + "通常是权限不一致：客户端以管理员身份运行，而 AgentHub 不是。\r\n"
+                    + "解决办法：右键 AgentHub → 以管理员身份运行；或者普通权限重启客户端。\r\n\r\n"
+                    + "也可以右键标签 →「选择窗口…」手动指定。",
+                    "窗口接管");
+            }
         }
 
         void Unstyle(AgentRuntime a, DockWin d)
@@ -5828,6 +5921,26 @@ namespace AgentHub
             return false;
         }
 
+        // 客户端的辅助窗口：输入法、托盘、崩溃上报、消息泵——按类名直接排除，
+        // 这样“不看类名收编主窗口”时也不会把这些东西当成主界面
+        static bool IsJunkWindowClass(string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return true;
+            if (cls == "IME" || cls == "MSCTFIME UI") return true;
+            if (cls.StartsWith("crashpad_", StringComparison.Ordinal)) return true;
+            if (cls.EndsWith("_StatusTrayWindow", StringComparison.Ordinal)) return true;
+            if (cls == "Base_PowerMessageWindow") return true;
+            if (cls.IndexOf("MessageWindow", StringComparison.Ordinal) >= 0) return true;
+            if (cls == "Electron_SystemPreferencesHostWindow") return true;
+            if (cls.StartsWith("tooltips_class32", StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        static long Area(WinInfo w)
+        {
+            return (long)(w.Rect.Right - w.Rect.Left) * (w.Rect.Bottom - w.Rect.Top);
+        }
+
         bool BelongsTo(AgentRuntime a, int pid)
         {
             if (pid > 0 && a.Pid == pid) return true;
@@ -5889,27 +6002,25 @@ namespace AgentHub
                     if (pn.Length == 0 || !names.Contains(pn)) return true;
                 }
 
-                // 有 owner 的是对话框/附属窗，不收；但 owner 已经不存在（上次宿主是被强杀的）就清掉，重新收养
+                // owner 是可见窗口 → 这是对话框/附属窗，不收；
+                // owner 隐藏（有的客户端会挂一个隐藏消息窗当 owner）或已销毁 → 按正常窗口处理
                 IntPtr owner = N.GetOwner(h);
-                if (owner != IntPtr.Zero && owner != Handle)
-                {
-                    if (N.IsWindow(owner)) return true;
-                    N.SetOwner(h, IntPtr.Zero);
-                }
+                if (owner != IntPtr.Zero && owner != Handle && N.IsWindow(owner) && N.IsWindowVisible(owner)) return true;
+                if (owner != IntPtr.Zero && owner != Handle && !N.IsWindow(owner)) N.SetOwner(h, IntPtr.Zero);
 
                 string cls = ClsOf(h);
-                if (!ClassAllowed(ip, cls)) return true;
+                if (IsJunkWindowClass(cls)) return true;
 
                 N.RECT r = new N.RECT();
                 if (!N.GetWindowRect(h, out r)) return true;
                 if (r.Right - r.Left < minW || r.Bottom - r.Top < minH) return true;
 
                 bool vis = N.IsWindowVisible(h);
-                if (!vis)
-                {
-                    // 隐藏窗口只在“正停在内容区”（说明是本程序上次停靠过的）时才认
-                    if (r.Left != cr.X || r.Top != cr.Y || r.Right != cr.Right || r.Bottom != cr.Bottom) return true;
-                }
+                // 自动扫描只认可见窗口；隐藏/托盘窗口留给点击标签时的 FindWin(allowHidden) 处理
+                if (!vis) return true;
+
+                StringBuilder tb = new StringBuilder(300);
+                N.GetWindowText(h, tb, 300);
 
                 WinInfo w = new WinInfo();
                 w.H = h;
@@ -5917,11 +6028,18 @@ namespace AgentHub
                 w.Cls = cls;
                 w.Rect = r;
                 w.Visible = vis;
+                w.Title = tb.ToString();
+                w.Owner = owner;
+                w.OwnerVisible = owner != IntPtr.Zero && N.IsWindow(owner) && N.IsWindowVisible(owner);
+                w.Tool = (N.GetWindowLong(h, N.GWL_EXSTYLE) & N.WS_EX_TOOLWINDOW) != 0;
                 hits.Add(w);
                 return true;
             }, IntPtr.Zero);
 
             if (hits.Count == 0) return false;
+
+            // 面积大的优先：没绑定窗口时，同一进程的多个可见窗口里挑最像主界面的那个
+            hits.Sort(delegate(WinInfo x, WinInfo y) { return Area(y).CompareTo(Area(x)); });
 
             for (int i = 0; i < hits.Count; i++)
             {
@@ -5929,6 +6047,21 @@ namespace AgentHub
                 AgentRuntime a = FindOwner(w);
                 if (a == null || a.Detached) continue;
                 if (a.Find(w.H) != null) continue;
+                // owner 是可见窗口 → 这是某个界面的附属对话框，不接管
+                if (w.OwnerVisible) continue;
+                bool unbound = a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd);
+                if (unbound)
+                {
+                    // 未绑定：不再要求窗口类名必须是 Chrome_WidgetWin。
+                    // Tauri / WebView2 / WinForms 等非 Chromium 客户端也能接进来，
+                    // 托盘、IME、崩溃上报等辅助窗口已在 IsJunkWindowClass 里排掉。
+                    if (w.Tool) continue;
+                }
+                else
+                {
+                    // 已绑定：多出来的新窗口仍要求可信类名，避免把各种浮层也收进来
+                    if (!ClassAllowed(w.Pid, w.Cls)) continue;
+                }
                 if (Adopt(a, w, cr, w.Visible)) changed = true;
             }
 
