@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
+﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
 // 编译：csc /target:winexe /win32manifest:app.manifest ...
 using System;
 using System.Collections;
@@ -5416,6 +5416,17 @@ namespace AgentHub
             catch { return false; }
         }
 
+        // 可信窗口类：Chromium 家族，或该 Agent 之前接管过的类名（首窗接管时会学习记录）
+        bool TrustedCls(AgentRuntime a, string cls)
+        {
+            if (string.IsNullOrEmpty(cls)) return false;
+            if (cls.StartsWith(CHROME_PREFIX, StringComparison.Ordinal)) return true;
+            if (a.Cfg.knownCls == null) return false;
+            for (int i = 0; i < a.Cfg.knownCls.Count; i++)
+                if (string.Equals(a.Cfg.knownCls[i], cls, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         // 判断某个 Agent 的客户端进程是否活着：绑定的 pid、本程序拉起的 pid、进程名、同安装目录进程，任意命中即可
         static bool AgentRunning(AgentRuntime a)
         {
@@ -6194,11 +6205,13 @@ namespace AgentHub
                 }
                 else
                 {
-                    // 已绑定主窗口后，不再自动收编其它顶层窗口。
-                    // 应用自己弹出的面板/对话框（Trae 的 Agent 窗口、浏览器弹窗等）如果被我们
-                    // 立刻接管并隐藏，用户看到的就是“点了没反应/切不过去”。
-                    // 需要多窗口时，用右键菜单「这个应用的其他窗口」显式选择。
-                    continue;
+                    // 已绑定主窗口后，默认不收编其它顶层窗口，避免把应用弹出的临时面板藏掉。
+                    // 例外：当前界面的窗口已经不可见（典型是 Trae 切到 Agent 模式后 IDE 窗口被隐藏），
+                    // 这时用可信类名的新窗口顶替，切换后的界面就会落回同一个标签里。
+                    if (active != a) continue;
+                    if (N.IsWindowVisible(a.Hwnd)) continue;
+                    if (w.Tool) continue;
+                    if (!TrustedCls(a, w.Cls)) continue;
                 }
                 if (Adopt(a, w, cr, w.Visible)) changed = true;
             }
@@ -6273,8 +6286,8 @@ namespace AgentHub
         bool Adopt(AgentRuntime a, WinInfo w, Rectangle cr, bool visible)
         {
             DockWin d = a.Add(w.H);
-            bool keepTraeTarget = IsTrae(a) && a.Hwnd != IntPtr.Zero && N.IsWindow(a.Hwnd);
-            if (!keepTraeTarget) a.Pid = w.Pid;
+            // 首次接管和“顶替”（如 Trae 切 Agent 模式）都按新窗口为准；旧窗口隐藏后仍留在列表里可切回
+            a.Pid = w.Pid;
             ClaimWindowProc(a, w.Pid);   // 认领这次启动派生出来的进程，退出宿主时一并关闭
             a.Starting = false;   // 扫到并接管了窗口，就不该一直显示“启动中”
             LearnClass(a, w.Cls);
@@ -6289,13 +6302,6 @@ namespace AgentHub
 
             if (visible)
             {
-                // Trae 的 Agent、IDE、不同项目可能同属一个进程。已有当前窗口时只登记新窗口，
-                // 不自动替换投递目标；用户可通过“这个应用的其他窗口”明确选择。
-                if (keepTraeTarget)
-                {
-                    N.ShowWindow(w.H, N.SW_HIDE);
-                    return true;
-                }
                 IntPtr old = a.Hwnd;
                 a.Hwnd = w.H;
                 if (active == a)
