@@ -1,0 +1,5 @@
+{"agents":[
+{"id":"5bc04c3d","name":"Doubao","exe":"","procName":"Doubao","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}],"boxX":0.5,"boxY":0.905},
+{"id":"0a93e3cf","name":"Trae CN","exe":"","procName":"Trae CN","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}],"boxX":0.36,"boxY":0.915},
+{"id":"ec0dcaf5","name":"WorkBuddy","exe":"","procName":"WorkBuddy","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}],"boxX":0.61,"boxY":0.84}
+],"win":{"has":false,"x":0,"y":0,"w":0,"h":0},"active":"","autoStart":false,"autoDeliver":true}

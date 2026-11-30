@@ -1,0 +1,23 @@
+# 运行时状态：不提交
+agents.json
+bus/
+profiles/
+wb-archive/
+*.log
+*.bak
+*.keep
+dbg_err.txt
+dbg_out.txt
+
+# 编译产物里只提交源码和两个 exe？默认不提交任何 exe，用 Release 或自己编
+*.exe
+*.pdb
+*.obj
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+bin/
+obj/
+Thumbs.db
+desktop.ini
