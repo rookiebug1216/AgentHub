@@ -1,4 +1,4 @@
-# AgentHub 一键安装（不写死任何绝对路径，全部按本脚本所在目录推算）
+﻿# AgentHub 一键安装（不写死任何绝对路径，全部按本脚本所在目录推算）
 # 用法：  powershell -ExecutionPolicy Bypass -File install.ps1
 # 可选：  -SkipPath 不加 PATH     -SkipSkill 不装 skill     -SkipTrae 不改 Trae 的 mcp.json
 #         -SkillTarget Doubao|WorkBuddy|All|None 只处理指定客户端的 Skill（默认 All）
@@ -50,34 +50,64 @@ if (-not $SkipPath) {
 } else { Write-Host "[1/4] 跳过 PATH" }
 
 # ---------------------------------------------------------------- 2) skill
-# 每个客户端只在自己目录已经存在时才装，不新建一堆没人用的目录
+# 只判断客户端本体初始化过没有；技能子目录不存在就补建。
+# 之前要求深层目录已存在，换台机器（新装客户端 / 没用过智能体模式）会整段跳过，界面上永远显示“未安装”
 if ($SkillTarget -ne "None") {
     $src = Join-Path $here "skills\agenthub-bus"
-    if (-not (Test-Path (Join-Path $src "SKILL.md"))) { Write-Host "[2/4] 没找到 skills\agenthub-bus\SKILL.md，跳过" }
-    else {
-        $targets = @()
-        $doubao = Join-Path $env:LOCALAPPDATA "Doubao\User Data\Default\.doubao\agent_mode\workspace\.user_skills"
-        if (($SkillTarget -eq "All" -or $SkillTarget -eq "Doubao") -and (Test-Path (Split-Path $doubao -Parent))) {
-            $targets += @{ path = (Join-Path $doubao "agenthub-bus"); wb = $false }
-        }
-        $wb = Join-Path $env:USERPROFILE ".workbuddy\skills"
-        if (($SkillTarget -eq "All" -or $SkillTarget -eq "WorkBuddy") -and (Test-Path $wb)) {
-            $targets += @{ path = (Join-Path $wb "agenthub-bus"); wb = $true }
-        }
-        if ($targets.Count -eq 0) { Write-Host "[2/4] 所选客户端没有可写的技能目录，跳过（可手动拷 skills\agenthub-bus）" }
-        foreach ($t in $targets) {
-            New-Item -ItemType Directory -Force -Path $t.path | Out-Null
-            Copy-Item (Join-Path $src "SKILL.md") (Join-Path $t.path "SKILL.md") -Force
-            if ($t.wb) {
-                $meta = @{
-                    display_name   = "AgentHub 总线"
-                    description_zh = "在本机多个 AI 客户端之间交接任务、结论和文件路径"
-                    description_en = "Hand off tasks and results between local AI clients"
-                } | ConvertTo-Json
-                [System.IO.File]::WriteAllText((Join-Path $t.path "_skillhub_meta.json"), $meta, (New-Object System.Text.UTF8Encoding($false)))
+    $hasSrc = Test-Path (Join-Path $src "SKILL.md")
+    $targets = @()
+    # 豆包：%LOCALAPPDATA%\Doubao\User Data\Default\.doubao 存在即视为客户端已初始化
+    $doubaoBase = Join-Path $env:LOCALAPPDATA "Doubao\User Data\Default\.doubao"
+    $doubao = Join-Path $doubaoBase "agent_mode\workspace\.user_skills"
+    if ($SkillTarget -eq "All" -or $SkillTarget -eq "Doubao") {
+        if (Test-Path $doubaoBase) { $targets += @{ path = (Join-Path $doubao "agenthub-bus"); wb = $false } }
+        else { Write-Host ("[2/4] 豆包未初始化，跳过：没找到 " + $doubaoBase) }
+    }
+    # WorkBuddy：用户目录 ~/.workbuddy 存在即视为客户端已初始化，skills 子目录缺失时由下面 New-Item 补建
+    $wbBase = Join-Path $env:USERPROFILE ".workbuddy"
+    $wb = Join-Path $wbBase "skills"
+    if ($SkillTarget -eq "All" -or $SkillTarget -eq "WorkBuddy") {
+        if (Test-Path $wbBase) { $targets += @{ path = (Join-Path $wb "agenthub-bus"); wb = $true } }
+        else { Write-Host ("[2/4] WorkBuddy 未初始化，跳过：没找到 " + $wbBase) }
+    }
+    if ($targets.Count -eq 0) { Write-Host "[2/4] 所选客户端都没有可写目录，跳过（可手动拷 skills\agenthub-bus）" }
+    foreach ($t in $targets) {
+        New-Item -ItemType Directory -Force -Path $t.path | Out-Null
+        $dest = Join-Path $t.path "SKILL.md"
+        if ($hasSrc) {
+            Copy-Item (Join-Path $src "SKILL.md") $dest -Force
+        } else {
+            # 发布包可能没带 skills 目录：改从 exe 内嵌资源取（build.ps1 编译时已把 SKILL.md 打包进去）。
+            # 老 exe 不认识 --skill，会退回 MCP 常驻模式，所以这里关掉 stdin 并设超时，避免安装卡死
+            try {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $mcp
+                $psi.Arguments = "--skill `"$dest`""
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardInput = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $p = [System.Diagnostics.Process]::Start($psi)
+                $p.StandardInput.Close()
+                $p.StandardOutput.ReadToEnd() | Out-Null
+                $p.StandardError.ReadToEnd() | Out-Null
+                if (-not $p.WaitForExit(10000)) { try { $p.Kill() } catch { } }
+            } catch { }
+            if (-not (Test-Path $dest)) {
+                Write-Host ("[2/4] 缺少 skill 文本（skills\agenthub-bus\SKILL.md 不在，exe 也没内嵌），跳过：" + $t.path)
+                continue
             }
-            Write-Host ("[2/4] skill 已更新：" + $t.path)
         }
+        if ($t.wb) {
+            $meta = @{
+                display_name   = "AgentHub 总线"
+                description_zh = "在本机多个 AI 客户端之间交接任务、结论和文件路径"
+                description_en = "Hand off tasks and results between local AI clients"
+            } | ConvertTo-Json
+            [System.IO.File]::WriteAllText((Join-Path $t.path "_skillhub_meta.json"), $meta, (New-Object System.Text.UTF8Encoding($false)))
+        }
+        Write-Host ("[2/4] skill 已更新：" + $t.path)
     }
 } else { Write-Host "[2/4] 跳过 skill" }
 

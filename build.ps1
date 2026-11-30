@@ -1,4 +1,4 @@
-# 编译 AgentHub.exe 与 AgentHubMcp.exe
+﻿# 编译 AgentHub.exe 与 AgentHubMcp.exe
 # 用法：powershell -ExecutionPolicy Bypass -File build.ps1
 # 只依赖系统自带的 .NET Framework 编译器，不需要 Visual Studio / dotnet SDK
 $ErrorActionPreference = "Stop"
@@ -28,7 +28,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "AgentHub.cs 编译失败（$LASTEXITCODE）" }
 
     Write-Host "编译 AgentHubMcp.exe …"
-    & $csc /nologo /target:exe /out:AgentHubMcp.exe /r:System.dll /r:System.Core.dll /r:System.Web.Extensions.dll AgentHubMcp.cs
+    # 把 skill 文本编进 exe：发布包即使漏掉 skills 目录，install.ps1 也能用 --skill 取出来安装
+    $skill = Join-Path $here "skills\agenthub-bus\SKILL.md"
+    if (-not (Test-Path $skill)) { throw "缺少 skills\agenthub-bus\SKILL.md，无法内嵌 skill" }
+    & $csc /nologo /target:exe /out:AgentHubMcp.exe /r:System.dll /r:System.Core.dll /r:System.Web.Extensions.dll "/resource:$skill,AgentHubMcp.SKILL.md" AgentHubMcp.cs
     if ($LASTEXITCODE -ne 0) { throw "AgentHubMcp.cs 编译失败（$LASTEXITCODE）" }
 
     Get-ChildItem AgentHub.exe, AgentHubMcp.exe | ForEach-Object { Write-Host ("  {0}  {1} 字节" -f $_.Name, $_.Length) }

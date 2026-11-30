@@ -1,10 +1,12 @@
 // AgentHubMcp — AgentHub 消息总线的 MCP 服务端（stdio JSON-RPC 2.0）
 // 让 agent 自己收发总线消息：agents_list / msg_send / msg_inbox / msg_mark
-// 编译：csc /target:exe /out:AgentHubMcp.exe /r:System.dll /r:System.Core.dll /r:System.Web.Extensions.dll AgentHubMcp.cs
+// 编译：csc /target:exe /out:AgentHubMcp.exe /r:System.dll /r:System.Core.dll /r:System.Web.Extensions.dll /resource:skills\agenthub-bus\SKILL.md,AgentHubMcp.SKILL.md AgentHubMcp.cs
 // 约定：stdout 只输出 JSON-RPC 报文，日志一律走 stderr，绝不污染协议流
+// SKILL.md 编进 exe：发布包即使漏带 skills 目录，install.ps1 也能用 --skill 取出来安装
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -247,6 +249,21 @@ namespace AgentHubMcp
             try { Console.Error.WriteLine("[agenthub-mcp] " + s); } catch { }
         }
 
+        // 取编译时用 /resource 嵌进来的 skills\agenthub-bus\SKILL.md；老 exe 没嵌入时返回 null
+        static string ReadSkill()
+        {
+            try
+            {
+                using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream("AgentHubMcp.SKILL.md"))
+                {
+                    if (s == null) return null;
+                    using (StreamReader r = new StreamReader(s, Encoding.UTF8))
+                        return r.ReadToEnd();
+                }
+            }
+            catch { return null; }
+        }
+
         static void Main(string[] args)
         {
             try
@@ -255,6 +272,31 @@ namespace AgentHubMcp
                 Console.InputEncoding = new UTF8Encoding(false);
             }
             catch { }
+
+            // --skill：打印内嵌的 skill 文本；带路径时直接写成 SKILL.md（install.ps1 装 skill 的兜底通道）
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] != "--skill") continue;
+                string skillDest = (i + 1 < args.Length && args[i + 1].Length > 0 && args[i + 1][0] != '-') ? args[i + 1] : "";
+                string skillText = ReadSkill();
+                if (skillText == null)
+                {
+                    Console.Error.WriteLine("[agenthub-mcp] 这个 exe 没有内嵌 skill 文本，请用新版 build.ps1 重新编译");
+                    Environment.ExitCode = 2;
+                    return;
+                }
+                try
+                {
+                    if (skillDest.Length > 0) File.WriteAllText(skillDest, skillText, new UTF8Encoding(false));
+                    else Console.Write(skillText);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("[agenthub-mcp] 写出 skill 失败：" + ex.Message);
+                    Environment.ExitCode = 3;
+                }
+                return;
+            }
 
             string busDir = Environment.GetEnvironmentVariable("AGENTHUB_BUS");
             string root = (busDir != null && busDir.Length > 0) ? busDir : Path.GetDirectoryName(Path.GetFullPath(Environment.GetCommandLineArgs()[0]));
