@@ -14,6 +14,8 @@ using System.Threading;
 using System.Windows.Forms;
 using System.Windows.Automation;
 using System.Web.Script.Serialization;
+using AgentHub.Core;
+using AgentHub.Workflow;
 
 namespace AgentHub
 {
@@ -36,6 +38,27 @@ namespace AgentHub
         [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int idx, int val);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int idx, IntPtr val);
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct GUITHREADINFO
+        {
+            public int cbSize;
+            public uint flags;
+            public IntPtr hwndActive;
+            public IntPtr hwndFocus;
+            public IntPtr hwndCapture;
+            public IntPtr hwndMenuOwner;
+            public IntPtr hwndMoveSize;
+            public IntPtr hwndCaret;
+            public RECT rcCaret;
+        }
+
+        [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
+        [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr wParam, StringBuilder lParam, uint flags, uint timeoutMs, out IntPtr result);
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public const int WM_GETTEXT = 0x000D;
+        public const int WM_GETTEXTLENGTH = 0x000E;
+
         [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
         [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
@@ -53,9 +76,56 @@ namespace AgentHub
             return (int)p;
         }
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
-        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", SetLastError = true)] internal static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder buf, ref int size);
-        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll")] internal static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool GetProcessTimes(IntPtr h, out long creation, out long exit, out long kernel, out long user);
+        const uint TH32CS_SNAPPROCESS = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct PROCESSENTRY32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint processId);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool Process32FirstW(IntPtr snapshot, ref PROCESSENTRY32 entry);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool Process32NextW(IntPtr snapshot, ref PROCESSENTRY32 entry);
+
+        // 快照当前所有进程的 PID → 父 PID，供退出时递归补齐启动器派生的子进程
+        public static Dictionary<uint, uint> ParentPids()
+        {
+            Dictionary<uint, uint> parents = new Dictionary<uint, uint>();
+            IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == new IntPtr(-1)) return parents;
+            try
+            {
+                PROCESSENTRY32 pe = new PROCESSENTRY32();
+                pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (!Process32FirstW(snap, ref pe)) return parents;
+                do
+                {
+                    parents[pe.th32ProcessID] = pe.th32ParentProcessID;
+                    pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                } while (Process32NextW(snap, ref pe));
+            }
+            catch { }
+            finally { CloseHandle(snap); }
+            return parents;
+        }
 
         // 取进程的真实 exe 路径（用受限权限查询，管理员进程也能读到路径，MainModule 未必行）
         public static string ExeOfPid(int pid)
@@ -362,12 +432,15 @@ namespace AgentHub
         // 输入框在窗口里的相对位置（用来点输入框）。-1 表示还没校准，按客户端名给默认值
         public double boxX { get; set; }
         public double boxY { get; set; }
-        // 单个 Agent 是否允许自动投递；手动查看和发送不受此开关限制
+        // 总线身份独立于随机标签 id 和可随时修改的显示名；旧配置加载时自动补齐
+        public string busId { get; set; }
+        // 该标签是否允许被选为自动投递目标；同类型账号标签共享一个总线邮箱
         public bool autoDeliver { get; set; }
 
         public AgentCfg()
         {
             id = Guid.NewGuid().ToString("N").Substring(0, 8);
+            busId = "";
             name = "";
             exe = "";
             args = "";
@@ -377,7 +450,8 @@ namespace AgentHub
             accounts = new List<AccountCfg>();
             boxX = -1;
             boxY = -1;
-            autoDeliver = true;
+            // 新标签默认只保留消息和角标，避免未经确认就模拟粘贴并回车
+            autoDeliver = false;
         }
     }
 
@@ -804,7 +878,12 @@ namespace AgentHub
             }
 
             string bkDir;
-            Backup(baseDir, out bkDir);
+            if (!Backup(baseDir, out bkDir))
+            {
+                // 没有可验证的备份就绝不修改数据库或侧边栏；不能带着“备份失败”继续写
+                msg = "同步已中止：本地数据库/侧边栏备份失败。\r\n请检查 wb-archive\\backup 目录的磁盘空间和写入权限，确认后再试。";
+                return -1;
+            }
 
             List<Dictionary<string, object>> sess = WbSq.Query(DbPath, "select id, title, created_at, user_id from sessions");
             List<string> ids = new List<string>();
@@ -894,6 +973,24 @@ namespace AgentHub
         public int h { get; set; }
     }
 
+    // 持久化的“宿主拥有进程”凭据：PID 必须和启动时间一起校验，避免 PID 复用误杀
+    public class OwnedProcessCfg
+    {
+        public int pid { get; set; }
+        public long startedUtcTicks { get; set; }
+        public string exe { get; set; }
+        public string busId { get; set; }
+        // 随机标签 id 用于区分共享 busId 的不同账号；退出宿主时不依赖它
+        public string ownerCfgId { get; set; }
+
+        public OwnedProcessCfg()
+        {
+            exe = "";
+            busId = "";
+            ownerCfgId = "";
+        }
+    }
+
     public class AppConfig
     {
         public List<AgentCfg> agents { get; set; }
@@ -904,6 +1001,11 @@ namespace AgentHub
         public bool coopEnabled { get; set; }
         // 自动投递总开关：关闭后仍保留消息和角标，但不让任何 Agent 自动执行
         public bool autoDeliver { get; set; }
+        // 即使标签被移除或宿主重启，也要保留尚未确认退出的拥有进程记录
+        public List<OwnedProcessCfg> ownedProcesses { get; set; }
+        // 项目注册表与窗口级绑定独立保存；旧配置没有这两个字段时按空列表迁移
+        public List<ProjectCfg> projects { get; set; }
+        public List<WindowBindingCfg> windowBindings { get; set; }
 
         public AppConfig()
         {
@@ -913,6 +1015,63 @@ namespace AgentHub
             coopEnabled = true;
             // 新用户先使用消息通知，主动确认后再开启自动粘贴与回车
             autoDeliver = false;
+            ownedProcesses = new List<OwnedProcessCfg>();
+            projects = new List<ProjectCfg>();
+            windowBindings = new List<WindowBindingCfg>();
+        }
+    }
+
+    // 宿主与 MCP 必须使用同一套数据目录规则，否则安装目录不可写时会读写两个不同的 bus
+    static class AppPaths
+    {
+        public static string ExeDir
+        {
+            get { return Path.GetDirectoryName(Path.GetFullPath(Application.ExecutablePath)); }
+        }
+
+        public static string DataDir
+        {
+            get
+            {
+                // 显式覆盖仅用于隔离验证或便携部署；正常安装不设置时保持原有目录规则。
+                string overrideDir = Environment.GetEnvironmentVariable("AGENTHUB_DATA_DIR");
+                if (!string.IsNullOrEmpty(overrideDir))
+                {
+                    string fullOverride = Path.GetFullPath(overrideDir);
+                    Directory.CreateDirectory(fullOverride);
+                    return fullOverride;
+                }
+                string dir = ExeDir;
+                if (CanWrite(dir)) return dir;
+                string local = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentHub");
+                Directory.CreateDirectory(local);
+                return local;
+            }
+        }
+
+        public static string BusRoot
+        {
+            get
+            {
+                string explicitRoot = Environment.GetEnvironmentVariable("AGENTHUB_BUS");
+                if (!string.IsNullOrEmpty(explicitRoot))
+                    return Path.GetFullPath(explicitRoot);
+                return Path.Combine(DataDir, "bus");
+            }
+        }
+
+        static bool CanWrite(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+                string probe = Path.Combine(dir, ".agenthub-write-" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "1", new UTF8Encoding(false));
+                File.Delete(probe);
+                return true;
+            }
+            catch { return false; }
         }
     }
 
@@ -930,7 +1089,27 @@ namespace AgentHub
         public List<string> files = new List<string>();
         public string created;
         public string state;
+        public string project_id;
+        public string workspace;
+        public string workflow_id;
+        public string run_id;
+        public string step_id;
+        public string correlation_id;
+        public string delivery_state;
+        public string delivery_error;
+        public string delivered_at;
+        public string task_updated_at;
+        public int delivery_attempts;
         public string FilePath;
+
+        public BusMsg()
+        {
+            id = ""; from = ""; to = ""; type = ""; subject = ""; body = "";
+            reply_to = ""; created = ""; state = "new"; FilePath = "";
+            project_id = ""; workspace = ""; workflow_id = ""; run_id = "";
+            step_id = ""; correlation_id = ""; delivery_state = "pending";
+            delivery_error = ""; delivered_at = ""; task_updated_at = "";
+        }
 
         public string OneLine()
         {
@@ -949,7 +1128,8 @@ namespace AgentHub
         {
             try
             {
-                Root = Path.Combine(hubDir, "bus");
+                // 显式 AGENTHUB_BUS 的优先级最高；否则跟随配置目录，避免宿主与 MCP 各写一份
+                Root = AppPaths.BusRoot;
                 Directory.CreateDirectory(Root);
                 Directory.CreateDirectory(Path.Combine(Root, "inbox"));
                 Directory.CreateDirectory(Path.Combine(Root, "archive"));
@@ -963,21 +1143,82 @@ namespace AgentHub
 
         public static string Inbox(string agent)
         {
-            return Path.Combine(Path.Combine(Root, "inbox"), agent);
+            // 所有外部身份都先经过白名单式字符清洗，阻止 .. / 分隔符穿出 inbox
+            string safe = IdOf(agent);
+            if (safe.Length == 0 || safe == "." || safe == "..")
+                throw new ArgumentException("无效的 agent id：" + (agent ?? ""));
+            return Path.Combine(Path.Combine(Root, "inbox"), safe);
         }
 
-        // id 在任一收件箱或归档里出现过就算用过（id 跨目录全局唯一）
+        public static bool ValidType(string type)
+        {
+            return type == "task" || type == "result" || type == "question" || type == "note";
+        }
+
+        public static bool ValidTaskState(string state)
+        {
+            return state == "new" || state == "read" || state == "working" ||
+                state == "input_required" || state == "done" || state == "failed";
+        }
+
+        // 将项目 ID 与目录快照发布给 MCP/CLI；这里不发布窗口 HWND、标题或进程路径。
+        public static void WriteProjectCatalog(List<ProjectCfg> projects)
+        {
+            if (!Ready || projects == null) return;
+            try
+            {
+                ProjectCatalog catalog = new ProjectCatalog();
+                catalog.projects = projects;
+                AtomicWriteText(Path.Combine(Root, "projects.json"),
+                    new JavaScriptSerializer().Serialize(catalog), true);
+            }
+            catch { }
+        }
+
+        // 跨进程互斥：宿主角标、MCP 和 CLI 可能同时写同一批消息
+        static Mutex Gate()
+        {
+            return new Mutex(false, @"Local\AgentHub.Bus.v1");
+        }
+
+        // 同目录临时文件 + File.Replace，保证读者不会看到只写了一半的 JSON。
+        // 目标不存在时用 File.Move 原子发布；不采用先删目标再移动的方式。
+        public static void AtomicWriteText(string path, string text, bool overwrite = true)
+        {
+            string dir = Path.GetDirectoryName(path);
+            Directory.CreateDirectory(dir);
+            if (!overwrite && File.Exists(path)) throw new IOException("目标文件已存在：" + path);
+            string tmp = Path.Combine(dir, ".tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(text);
+                    sw.Flush();
+                    fs.Flush(true);
+                }
+                if (overwrite && File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        // id 在任一收件箱或归档（含 YYYY-MM 子目录）里出现过就算用过
         public static bool IdUsedAnywhere(string id)
         {
             try
             {
                 string f = id + ".json";
                 string inbox = Path.Combine(Root, "inbox");
-                if (Directory.Exists(inbox))
-                    foreach (string d in Directory.GetDirectories(inbox))
-                        if (File.Exists(Path.Combine(d, f))) return true;
+                if (Directory.Exists(inbox) && Directory.GetFiles(inbox, f, SearchOption.AllDirectories).Length > 0)
+                    return true;
                 string arch = Path.Combine(Root, "archive");
-                if (Directory.Exists(arch) && File.Exists(Path.Combine(arch, f))) return true;
+                if (Directory.Exists(arch) && Directory.GetFiles(arch, f, SearchOption.AllDirectories).Length > 0)
+                    return true;
             }
             catch { }
             return false;
@@ -987,12 +1228,36 @@ namespace AgentHub
         public static string IdOf(string name)
         {
             if (name == null || name.Length == 0) return "";
-            string n = name.ToLower();
+            string n = name.ToLowerInvariant();
             if (n.IndexOf("doubao") >= 0 || n.IndexOf("豆包") >= 0) return "doubao";
             if (n.IndexOf("trae") >= 0) return "trae";
-            if (n.IndexOf("workbuddy") >= 0) return "workbuddy";
-            string s = Regex.Replace(name, "[^0-9A-Za-z]+", "").ToLower();
+            if (n.IndexOf("workbuddy") >= 0 || n.IndexOf("work buddy") >= 0) return "workbuddy";
+            string s = Regex.Replace(name, "[^0-9A-Za-z._-]+", "").ToLowerInvariant();
             return s.Length > 0 ? s : "agent";
+        }
+
+        // 配置身份只在迁移/显式修改时计算，之后重命名标签不会改变邮箱。
+        // 内置客户端按 procName/exe 找回规范类型；自定义客户端优先沿用旧版显示名目录。
+        public static string IdOfCfg(AgentCfg c)
+        {
+            if (c == null) return "";
+            if (!string.IsNullOrEmpty(c.busId))
+            {
+                string configured = IdOf(c.busId);
+                // 空串会被 IdOf 归一为 agent，所以必须先判断原始值，不能把无效配置误当成显式身份
+                if (configured.Length > 0 && configured != "agent" && configured != "." && configured != "..")
+                    return configured;
+                if (c.busId == "agent") return "agent";
+            }
+            string procId = IdOf(c.procName);
+            string exeId = "";
+            try { exeId = IdOf(Path.GetFileNameWithoutExtension(c.exe ?? "")); }
+            catch { exeId = ""; }
+            if (procId == "doubao" || procId == "trae" || procId == "workbuddy") return procId;
+            if (exeId == "doubao" || exeId == "trae" || exeId == "workbuddy") return exeId;
+            if (!string.IsNullOrEmpty(c.name)) return IdOf(c.name);
+            if (procId.Length > 0) return procId;
+            return exeId == "." || exeId == ".." ? "" : exeId;
         }
 
         public static string NameOf(string id)
@@ -1001,6 +1266,34 @@ namespace AgentHub
             if (id == "trae") return "Trae CN";
             if (id == "workbuddy") return "WorkBuddy";
             return id;
+        }
+
+        // 把当前配置里的稳定总线身份发布给 MCP。多账号标签只发布一条共享邮箱记录。
+        public static void WriteAgentRegistry(List<AgentCfg> agents)
+        {
+            if (!Ready || agents == null) return;
+            try
+            {
+                Dictionary<string, object> root = new Dictionary<string, object>();
+                List<object> list = new List<object>();
+                HashSet<string> seen = new HashSet<string>();
+                foreach (AgentCfg a in agents)
+                {
+                    string bid = IdOfCfg(a);
+                    if (bid.Length == 0 || !seen.Add(bid)) continue;
+                    Directory.CreateDirectory(Inbox(bid));
+                    Dictionary<string, object> g = new Dictionary<string, object>();
+                    g["id"] = bid;
+                    g["name"] = NameOf(bid);
+                    // 能力沿用协议现有字段；不把本机路径、账号目录或随机标签 id 写进总线
+                    g["supports"] = new object[] { "task", "result", "question", "note" };
+                    list.Add(g);
+                }
+                root["agents"] = list;
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                AtomicWriteText(Path.Combine(Root, "agents.json"), js.Serialize(root));
+            }
+            catch { }
         }
 
         static string J(string s)
@@ -1041,7 +1334,18 @@ namespace AgentHub
             }
             sb.Append("],\n");
             sb.Append("  \"created\": ").Append(J(m.created)).Append(",\n");
-            sb.Append("  \"state\": ").Append(J(m.state)).Append("\n");
+            sb.Append("  \"state\": ").Append(J(m.state)).Append(",\n");
+            sb.Append("  \"project_id\": ").Append(J(m.project_id)).Append(",\n");
+            sb.Append("  \"workspace\": ").Append(J(m.workspace)).Append(",\n");
+            sb.Append("  \"workflow_id\": ").Append(J(m.workflow_id)).Append(",\n");
+            sb.Append("  \"run_id\": ").Append(J(m.run_id)).Append(",\n");
+            sb.Append("  \"step_id\": ").Append(J(m.step_id)).Append(",\n");
+            sb.Append("  \"correlation_id\": ").Append(J(m.correlation_id)).Append(",\n");
+            sb.Append("  \"delivery_state\": ").Append(J(m.delivery_state)).Append(",\n");
+            sb.Append("  \"delivery_error\": ").Append(J(m.delivery_error)).Append(",\n");
+            sb.Append("  \"delivered_at\": ").Append(J(m.delivered_at)).Append(",\n");
+            sb.Append("  \"task_updated_at\": ").Append(J(m.task_updated_at)).Append(",\n");
+            sb.Append("  \"delivery_attempts\": ").Append(m.delivery_attempts.ToString()).Append("\n");
             sb.Append("}\n");
             return sb.ToString();
         }
@@ -1053,11 +1357,20 @@ namespace AgentHub
             return "";
         }
 
+        public static string ReadAllShared(string path)
+        {
+            // 允许其他进程替换/删除目标；否则宿主每 3 秒读消息会和 MCP 的原子状态更新互相占用
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
         public static BusMsg Load(string path)
         {
             try
             {
-                string txt = File.ReadAllText(path, Encoding.UTF8);
+                string txt = ReadAllShared(path);
                 Dictionary<string, object> d = new JavaScriptSerializer().DeserializeObject(txt) as Dictionary<string, object>;
                 if (d == null) return null;
                 BusMsg m = new BusMsg();
@@ -1071,6 +1384,35 @@ namespace AgentHub
                 m.created = G(d, "created");
                 m.state = G(d, "state");
                 if (m.state.Length == 0) m.state = "new";
+                m.project_id = G(d, "project_id");
+                m.workspace = G(d, "workspace");
+                m.workflow_id = G(d, "workflow_id");
+                m.run_id = G(d, "run_id");
+                m.step_id = G(d, "step_id");
+                m.correlation_id = G(d, "correlation_id");
+                m.delivery_state = G(d, "delivery_state");
+                m.delivery_error = G(d, "delivery_error");
+                m.delivered_at = G(d, "delivered_at");
+                m.task_updated_at = G(d, "task_updated_at");
+                int attempts;
+                if (int.TryParse(G(d, "delivery_attempts"), out attempts)) m.delivery_attempts = attempts;
+                // 旧 JSON 缺少新字段时统一转为非 null 字符串，避免路由和界面空引用。
+                if (m.project_id == null) m.project_id = "";
+                if (m.workspace == null) m.workspace = "";
+                if (m.workflow_id == null) m.workflow_id = "";
+                if (m.run_id == null) m.run_id = "";
+                if (m.step_id == null) m.step_id = "";
+                if (m.correlation_id == null) m.correlation_id = "";
+                if (m.delivery_state == null) m.delivery_state = "";
+                if (m.delivery_error == null) m.delivery_error = "";
+                if (m.delivered_at == null) m.delivered_at = "";
+                if (m.task_updated_at == null) m.task_updated_at = "";
+                if (m.reply_to == null) m.reply_to = "";
+                if (m.subject == null) m.subject = "";
+                if (m.body == null) m.body = "";
+                if (m.from == null) m.from = "";
+                if (m.to == null) m.to = "";
+                if (m.type == null) m.type = "";
                 object fl;
                 if (d.TryGetValue("files", out fl) && fl is object[])
                 {
@@ -1083,39 +1425,120 @@ namespace AgentHub
             catch { return null; }
         }
 
-        public static BusMsg Send(string from, string to, string type, string subject, string body, List<string> files, string replyTo)
+        public static BusMsg Send(string from, string to, string type, string subject, string body,
+            List<string> files, string replyTo)
         {
-            if (!Ready) return null;
+            string err;
+            return Send(from, to, type, subject, body, files, replyTo, null, false, out err);
+        }
+
+        public static BusMsg Send(string from, string to, string type, string subject, string body,
+            List<string> files, string replyTo, MessageContext context, bool trustedWorkflow, out string err)
+        {
+            err = "";
+            if (!Ready) { err = "总线未初始化"; return null; }
+            bool got = false;
+            Mutex gate = Gate();
             try
             {
+                got = gate.WaitOne(5000);
+                if (!got) { err = "总线锁等待超时"; return null; }
+                string safeTo = IdOf(to);
+                string safeFrom = IdOf(from);
+                string msgType = type != null && type.Length > 0 ? type : "task";
+                if (!ValidType(msgType)) { err = "不支持的消息类型"; return null; }
                 BusMsg m = new BusMsg();
-                m.from = from;
-                m.to = to;
-                m.type = type != null && type.Length > 0 ? type : "task";
+                m.from = safeFrom;
+                m.to = safeTo;
+                m.type = msgType;
                 m.subject = subject != null ? subject : "";
                 m.body = body != null ? body : "";
                 m.reply_to = replyTo != null ? replyTo : "";
                 m.created = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
                 m.state = "new";
+                m.delivery_state = "pending";
+                m.task_updated_at = m.created;
+
+                List<ProjectCfg> projects = ReadProjects();
+                MessageContext inherited = null;
+                if (m.reply_to.Length > 0)
+                {
+                    BusMsg original = FindMessageById(m.reply_to);
+                    if (original == null) { err = "reply_to 原消息不存在：" + m.reply_to; return null; }
+                    inherited = new MessageContext();
+                    inherited.projectId = original.project_id ?? "";
+                    inherited.workspace = original.workspace ?? "";
+                    inherited.workflowId = original.workflow_id ?? "";
+                    inherited.runId = original.run_id ?? "";
+                    inherited.stepId = original.step_id ?? "";
+                    inherited.correlationId = original.correlation_id ?? "";
+                }
+
+                string requestedProject = context != null ? (context.projectId ?? "") : "";
+                if (requestedProject.Length == 0 && inherited != null) requestedProject = inherited.projectId;
+                ProjectCfg project = ProjectManager.FindProject(projects, requestedProject);
+                if (requestedProject.Length > 0)
+                {
+                    if (project == null) { err = "project_id 不在项目注册表：" + requestedProject; return null; }
+                    m.project_id = project.id;
+                    m.workspace = project.rootPath;
+                }
+                if (inherited != null)
+                {
+                    if (m.project_id.Length > 0 && inherited.projectId.Length > 0 && m.project_id != inherited.projectId)
+                    {
+                        err = "reply_to 属于另一个项目，不能改发";
+                        return null;
+                    }
+                    m.workflow_id = inherited.workflowId;
+                    m.run_id = inherited.runId;
+                    m.step_id = inherited.stepId;
+                    m.correlation_id = inherited.correlationId;
+                    if (m.project_id.Length == 0) m.workspace = inherited.workspace;
+                }
+                if (trustedWorkflow && context != null)
+                {
+                    if (m.workflow_id.Length == 0) m.workflow_id = context.workflowId ?? "";
+                    if (m.run_id.Length == 0) m.run_id = context.runId ?? "";
+                    if (m.step_id.Length == 0) m.step_id = context.stepId ?? "";
+                    if (m.correlation_id.Length == 0) m.correlation_id = context.correlationId ?? "";
+                }
                 if (files != null) m.files.AddRange(files);
 
-                Directory.CreateDirectory(Inbox(to));
-                // 带毫秒：同一秒给不同 agent 发消息也不会撞 id（id 跨目录当成全局唯一）
+                string dir = Inbox(safeTo);
+                Directory.CreateDirectory(dir);
                 string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmssfff");
-                string id = stamp + "-0001";
-                int k = 1;
-                while (IdUsedAnywhere(id) && k < 200)
+                for (int k = 1; k <= 200; k++)
                 {
-                    k++;
-                    id = stamp + "-" + k.ToString("0000");
+                    string id = stamp + "-" + k.ToString("0000");
+                    if (IdUsedAnywhere(id)) continue;
+                    m.id = id;
+                    string path = Path.Combine(dir, id + ".json");
+                    try
+                    {
+                        AtomicWriteText(path, Render(m), false);
+                        m.FilePath = path;
+                        return m;
+                    }
+                    catch (IOException) { }
                 }
-                m.id = id;
-                string path = Path.Combine(Inbox(to), id + ".json");
-                File.WriteAllText(path, Render(m), new UTF8Encoding(false));
-                m.FilePath = path;
-                return m;
+                err = "消息序号冲突，写入失败";
+                return null;
             }
-            catch { return null; }
+            catch (Exception ex) { err = ex.Message; return null; }
+            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
+        }
+
+        public static List<ProjectCfg> ReadProjects()
+        {
+            try
+            {
+                string path = Path.Combine(Root, "projects.json");
+                if (!File.Exists(path)) return new List<ProjectCfg>();
+                ProjectCatalog catalog = new JavaScriptSerializer().Deserialize<ProjectCatalog>(ReadAllShared(path));
+                return catalog != null && catalog.projects != null ? catalog.projects : new List<ProjectCfg>();
+            }
+            catch { return new List<ProjectCfg>(); }
         }
 
         public static List<BusMsg> Read(string agent, bool unreadOnly)
@@ -1159,13 +1582,165 @@ namespace AgentHub
         public static bool Mark(BusMsg m, string state)
         {
             if (m == null || m.FilePath == null || m.FilePath.Length == 0) return false;
+            bool got = false;
+            Mutex gate = Gate();
             try
             {
+                got = gate.WaitOne(5000);
+                if (!got) return false;
+                // 锁内重读，避免拿扫描时的旧正文覆盖另一个进程刚更新的状态
+                BusMsg current = Load(m.FilePath);
+                if (current == null) return false;
+                if (current.state == "done" && state == "read")
+                {
+                    m.state = "done";
+                    return true;
+                }
+                current.state = state;
+                current.task_updated_at = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
+                AtomicWriteText(m.FilePath, Render(current));
                 m.state = state;
-                File.WriteAllText(m.FilePath, Render(m), new UTF8Encoding(false));
+                m.task_updated_at = current.task_updated_at;
                 return true;
             }
             catch { return false; }
+            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
+        }
+
+        // 工作流恢复或结果查询时按 ID 全局查找原消息（含归档）。
+        public static BusMsg FindMessageById(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            try
+            {
+                string fileName = id + ".json";
+                string inbox = Path.Combine(Root, "inbox");
+                if (Directory.Exists(inbox))
+                {
+                    string[] files = Directory.GetFiles(inbox, fileName, SearchOption.AllDirectories);
+                    if (files.Length > 0) return Load(files[0]);
+                }
+                string archive = Path.Combine(Root, "archive");
+                if (Directory.Exists(archive))
+                {
+                    string[] files = Directory.GetFiles(archive, fileName, SearchOption.AllDirectories);
+                    if (files.Length > 0) return Load(files[0]);
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // 汇总所有 Agent 收件箱与归档中的关联回复。仅用于工作流结果回收，不按正文猜测归属。
+        public static List<BusMsg> FindWorkflowReplies(string runId, string stepId, string replyTo)
+        {
+            List<BusMsg> result = new List<BusMsg>();
+            if (string.IsNullOrEmpty(runId) || string.IsNullOrEmpty(stepId)) return result;
+            try
+            {
+                List<string> files = new List<string>();
+                string inbox = Path.Combine(Root, "inbox");
+                string archive = Path.Combine(Root, "archive");
+                if (Directory.Exists(inbox)) files.AddRange(Directory.GetFiles(inbox, "*.json", SearchOption.AllDirectories));
+                if (Directory.Exists(archive)) files.AddRange(Directory.GetFiles(archive, "*.json", SearchOption.AllDirectories));
+                for (int i = 0; i < files.Count; i++)
+                {
+                    BusMsg m = Load(files[i]);
+                    if (m == null || m.type != "result") continue;
+                    if (m.run_id != runId || m.step_id != stepId) continue;
+                    if (!string.IsNullOrEmpty(replyTo) && m.reply_to != replyTo) continue;
+                    result.Add(m);
+                }
+                result.Sort(delegate(BusMsg a, BusMsg b)
+                {
+                    int c = string.CompareOrdinal(a.created, b.created);
+                    return c != 0 ? c : string.CompareOrdinal(a.id, b.id);
+                });
+            }
+            catch { }
+            return result;
+        }
+
+        // 用户取消尚未回车的消息。已 submitted 的消息不能由宿主撤回，因此这里必须拒绝。
+        public static bool CancelUndelivered(string messageId, out string error)
+        {
+            error = "";
+            BusMsg snapshot = FindMessageById(messageId);
+            if (snapshot == null) { error = "原消息不存在"; return false; }
+            if (snapshot.delivery_state == "submitted") { error = "消息已回车，无法由宿主撤回；请在 Agent 窗口中人工处理"; return false; }
+            bool got = false;
+            Mutex gate = Gate();
+            try
+            {
+                got = gate.WaitOne(5000);
+                if (!got) { error = "总线锁等待超时"; return false; }
+                BusMsg current = Load(snapshot.FilePath);
+                if (current == null) { error = "消息读取失败"; return false; }
+                if (current.delivery_state == "submitted") { error = "消息已回车，不能取消投递"; return false; }
+                current.state = "failed";
+                current.delivery_state = "failed";
+                current.delivery_error = "cancelled_by_user: 用户在流程中心取消，未投递";
+                current.task_updated_at = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
+                AtomicWriteText(current.FilePath, Render(current));
+                return true;
+            }
+            catch (Exception ex) { error = ex.Message; return false; }
+            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
+        }
+
+        // 只更新宿主投递字段。锁内重读可避免覆盖 Agent 刚写入的 working/done 状态。
+        public static bool UpdateDelivery(BusMsg snapshot, string deliveryState, string error, bool attempt)
+        {
+            if (snapshot == null || string.IsNullOrEmpty(snapshot.FilePath)) return false;
+            bool got = false;
+            Mutex gate = Gate();
+            try
+            {
+                got = gate.WaitOne(5000);
+                if (!got) return false;
+                BusMsg current = Load(snapshot.FilePath);
+                if (current == null) return false;
+                if (attempt) current.delivery_attempts++;
+                current.delivery_state = deliveryState ?? "";
+                current.delivery_error = error ?? "";
+                if (deliveryState == "submitted")
+                    current.delivered_at = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
+                AtomicWriteText(current.FilePath, Render(current));
+                snapshot.delivery_state = current.delivery_state;
+                snapshot.delivery_error = current.delivery_error;
+                snapshot.delivered_at = current.delivered_at;
+                snapshot.delivery_attempts = current.delivery_attempts;
+                return true;
+            }
+            catch { return false; }
+            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
+        }
+
+        // 人工为未分配/受阻消息指定项目。已提交消息禁止改投，避免跨项目重复执行。
+        public static bool AssignProject(BusMsg snapshot, string projectId, string workspace)
+        {
+            if (snapshot == null || string.IsNullOrEmpty(snapshot.FilePath)) return false;
+            bool got = false;
+            Mutex gate = Gate();
+            try
+            {
+                got = gate.WaitOne(5000);
+                if (!got) return false;
+                BusMsg current = Load(snapshot.FilePath);
+                if (current == null || current.delivery_state == "submitted") return false;
+                current.project_id = projectId ?? "";
+                current.workspace = workspace ?? "";
+                current.delivery_state = "pending";
+                current.delivery_error = "";
+                AtomicWriteText(current.FilePath, Render(current));
+                snapshot.project_id = current.project_id;
+                snapshot.workspace = current.workspace;
+                snapshot.delivery_state = current.delivery_state;
+                snapshot.delivery_error = "";
+                return true;
+            }
+            catch { return false; }
+            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
         }
 
         public static void Open(string agent)
@@ -1191,6 +1766,55 @@ namespace AgentHub
         public bool HasBefore;
         public N.RECT BeforeRect;
         public bool WasMin;      // 接管前本来是不是最小化状态
+    }
+
+    // 为项目路由读取真实 HWND 证据；只枚举和读取，不激活窗口、不发送输入。
+    class HostProjectWindowProvider : IProjectWindowProvider
+    {
+        public WindowEvidence Inspect(long hwnd)
+        {
+            WindowEvidence ev = new WindowEvidence();
+            ev.Hwnd = hwnd;
+            IntPtr h = new IntPtr(hwnd);
+            ev.Exists = hwnd != 0 && N.IsWindow(h);
+            if (!ev.Exists) return ev;
+            ev.Visible = N.IsWindowVisible(h);
+            uint pid = 0;
+            N.GetWindowThreadProcessId(h, out pid);
+            ev.ProcessPath = N.ExeOfPid((int)pid);
+            StringBuilder sb = new StringBuilder(1024);
+            N.GetWindowText(h, sb, sb.Capacity);
+            ev.Title = sb.ToString();
+            return ev;
+        }
+
+        public IList<WindowEvidence> EnumerateClientWindows(string clientType)
+        {
+            List<WindowEvidence> list = new List<WindowEvidence>();
+            string wanted = ProjectManager.NormalizeClient(clientType);
+            N.EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                if (!N.IsWindowVisible(h)) return true;
+                uint pid = 0;
+                N.GetWindowThreadProcessId(h, out pid);
+                if (pid == 0) return true;
+                string processName = "";
+                try { processName = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
+                catch { return true; }
+                if (ProjectManager.NormalizeClient(processName) != wanted) return true;
+                WindowEvidence ev = new WindowEvidence();
+                ev.Hwnd = h.ToInt64();
+                ev.Exists = true;
+                ev.Visible = true;
+                ev.ProcessPath = N.ExeOfPid((int)pid);
+                StringBuilder sb = new StringBuilder(1024);
+                N.GetWindowText(h, sb, sb.Capacity);
+                ev.Title = sb.ToString();
+                list.Add(ev);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
     }
 
     class AgentRuntime
@@ -1884,6 +2508,7 @@ namespace AgentHub
         public event ConnectorHandler InstallRequested;
         public event Action SelfCheckRequested;
         public event Action OpenBusRequested;
+        public event Action ProjectCenterRequested;
 
         readonly float S;
         readonly List<AgentRuntime> agents;
@@ -1996,6 +2621,9 @@ namespace AgentHub
             TextRenderer.DrawText(g, "协同", fStrong, Rect(18, 68, 76, 26), blue,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             TextRenderer.DrawText(g, "能力", fText, Rect(104, 68, 76, 26), Color.FromArgb(170, 176, 186),
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            Rectangle rProjectsTab = Rect(190, 68, 92, 26);
+            TextRenderer.DrawText(g, "项目与流程", fText, rProjectsTab, Color.FromArgb(105, 113, 128),
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             using (SolidBrush b = new SolidBrush(blue)) g.FillRectangle(b, Px(38), Px(94), Px(36), Px(2));
 
@@ -2130,6 +2758,12 @@ namespace AgentHub
                 AutoDeliver = !AutoDeliver;
                 if (AutoDeliverChanged != null) AutoDeliverChanged(AutoDeliver);
                 Invalidate();
+                return;
+            }
+            if (Rect(190, 68, 92, 26).Contains(e.Location))
+            {
+                Close();
+                if (ProjectCenterRequested != null) ProjectCenterRequested();
                 return;
             }
             for (int i = 0; i < agentToggles.Length; i++)
@@ -3245,6 +3879,8 @@ namespace AgentHub
         DateTime lastBusScan = DateTime.MinValue;
         DateTime lastAutoBind = DateTime.MinValue;
         DateTime lastAliveScan = DateTime.MinValue;
+        WorkflowEngine workflowEngine;
+        readonly List<WorkflowLoadIssue> workflowIssues = new List<WorkflowLoadIssue>();
 
         int Px(int v) { return (int)Math.Round(v * S); }
 
@@ -3256,6 +3892,8 @@ namespace AgentHub
             cfgPath = ResolveCfgPath();
             cfg = LoadCfg();
             Bus.Init(Path.GetDirectoryName(cfgPath));
+            Bus.WriteAgentRegistry(cfg.agents);
+            Bus.WriteProjectCatalog(cfg.projects);
             if (cfg.agents.Count == 0)
             {
                 cfg.agents = Discovery.Seed();
@@ -3263,6 +3901,7 @@ namespace AgentHub
                 if (cfg.agents.Count == 0) cfg.agents = Discovery.Defaults();
                 else Discovery.AddRunningMissing(cfg.agents);
                 SaveCfg();
+                Bus.WriteAgentRegistry(cfg.agents);
             }
 
             Text = "AgentHub · 多 Agent 工作台";
@@ -3311,6 +3950,160 @@ namespace AgentHub
             {
                 if (active != null && !active.Detached) Sync(active);
             };
+            StartWorkflowEngine();
+        }
+
+        void StartWorkflowEngine()
+        {
+            WorkflowEngineHost host = new WorkflowEngineHost();
+            host.Projects = cfg.projects;
+            host.DataDirectory = AppPaths.DataDir;
+            host.Log = PasteLog;
+            host.SendAiStep = CreateWorkflowMessage;
+            host.FindMessage = FindWorkflowMessage;
+            host.FindResult = FindWorkflowResult;
+            host.SetMessageState = SetWorkflowMessageState;
+            host.CancelMessage = CancelWorkflowMessage;
+            host.RequeueMessage = RequeueWorkflowMessage;
+            workflowEngine = new WorkflowEngine(host);
+            workflowIssues.AddRange(workflowEngine.Reload());
+            workflowEngine.Start();
+        }
+
+        string CreateWorkflowMessage(WorkflowStep step, WorkflowRun run, string prompt)
+        {
+            string client = ProjectManager.NormalizeClient(step.ai.client);
+            string agentId = Bus.IdOf(client);
+            if (agentId.Length == 0) throw new Exception("无法识别 AI 客户端：" + step.ai.client);
+            MessageContext context = new MessageContext();
+            context.projectId = run.Step(step.id).projectId;
+            context.workflowId = run.workflowId;
+            context.runId = run.id;
+            context.stepId = step.id;
+            context.correlationId = run.id + ":" + step.id;
+            string err = "";
+            BusMsg m = Bus.Send("workflow", agentId, "task", step.name, prompt,
+                new List<string>(), "", context, true, out err);
+            if (m == null) throw new Exception(err);
+            return m.id;
+        }
+
+        BusMessageSnapshot FindWorkflowMessage(string messageId, string agentId)
+        {
+            // messageId 全局唯一，优先按 ID 精确查找，避免把项目 ID 误当成 Agent bus ID。
+            BusMsg m = Bus.FindMessageById(messageId);
+            if (m == null)
+            {
+                string id = Bus.IdOf(agentId);
+                if (id.Length == 0) return null;
+                List<BusMsg> messages = Bus.Read(id, false);
+                for (int i = 0; i < messages.Count; i++)
+                    if (messages[i].id == messageId) { m = messages[i]; break; }
+            }
+            if (m == null) return null;
+            BusMessageSnapshot s = new BusMessageSnapshot();
+            s.Id = m.id; s.State = m.state; s.DeliveryState = m.delivery_state;
+            s.DeliveryError = m.delivery_error; s.ProjectId = m.project_id;
+            s.RunId = m.run_id; s.StepId = m.step_id; s.ResultBody = m.body;
+            s.DeliveredAt = m.delivered_at ?? "";
+            s.TaskUpdatedAt = m.task_updated_at ?? "";
+            return s;
+        }
+
+        // 查找某个 AI 步骤通过 reply_to 产生的结果消息。只接受 run/step 完全匹配的结果，
+        // 不能仅凭同一项目或同一 Agent 就把正文当作当前步骤结果。
+        BusMessageSnapshot FindWorkflowResult(string runId, string stepId, string replyTo)
+        {
+            List<BusMsg> results = Bus.FindWorkflowReplies(runId, stepId, replyTo);
+            if (results.Count == 0) return null;
+            BusMsg m = results[results.Count - 1];
+            BusMessageSnapshot s = new BusMessageSnapshot();
+            s.Id = m.id; s.State = m.state; s.DeliveryState = m.delivery_state;
+            s.ProjectId = m.project_id; s.RunId = m.run_id; s.StepId = m.step_id;
+            s.ResultBody = m.body; s.DeliveredAt = m.delivered_at ?? "";
+            return s;
+        }
+
+        bool SetWorkflowMessageState(string messageId, string state)
+        {
+            try
+            {
+                BusMsg m = Bus.FindMessageById(messageId);
+                return m != null && Bus.Mark(m, state);
+            }
+            catch (Exception ex)
+            {
+                PasteLog("set workflow message state failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        string CancelWorkflowMessage(string messageId)
+        {
+            string error;
+            Bus.CancelUndelivered(messageId, out error);
+            return error;
+        }
+
+        bool RequeueWorkflowMessage(string messageId)
+        {
+            try
+            {
+                BusMsg m = Bus.FindMessageById(messageId);
+                if (m == null || m.delivery_state == "submitted") return false;
+                bool saved = Bus.UpdateDelivery(m, "pending", "用户在流程中心继续等待，重新检查路由", false);
+                if (saved) seenIds.Remove(messageId);
+                return saved;
+            }
+            catch (Exception ex)
+            {
+                PasteLog("requeue workflow message failed: " + ex.Message);
+                return false;
+            }
+        }
+
+        string CheckProjectDeletion(string projectId)
+        {
+            try
+            {
+                if (workflowEngine != null)
+                {
+                    List<WorkflowDefinition> definitions = workflowEngine.Definitions();
+                    for (int i = 0; i < definitions.Count; i++)
+                    {
+                        WorkflowDefinition wf = definitions[i];
+                        bool uses = wf.project_id == projectId;
+                        for (int k = 0; k < wf.steps.Count; k++)
+                            if (wf.steps[k].projectId == projectId) uses = true;
+                        if (uses) return "流程「" + wf.name + "」仍引用该项目，请先修改或停用对应 YAML。";
+                    }
+                    List<WorkflowRun> runs = workflowEngine.RecentRuns(200);
+                    for (int i = 0; i < runs.Count; i++)
+                    {
+                        WorkflowRun run = runs[i];
+                        if (run.projectId != projectId) continue;
+                        if (run.state == "running" || run.state == "queued" || run.state == "waiting_input" ||
+                            run.state == "cancelling" || run.state == "interrupted" || run.state == "blocked")
+                            return "Run " + run.id + " 尚未终结或需要人工处理，请先取消/完成后再删除项目。";
+                    }
+                }
+                for (int i = 0; i < rt.Count; i++)
+                {
+                    string agentId = Bus.IdOfCfg(rt[i].Cfg);
+                    if (agentId.Length == 0) continue;
+                    List<BusMsg> messages = Bus.Read(agentId, false);
+                    for (int k = 0; k < messages.Count; k++)
+                    {
+                        BusMsg m = messages[k];
+                        if (m.project_id != projectId) continue;
+                        // 已回车但尚未 done/failed 的任务同样依赖该项目，不能因 delivery_state=submitted 而放行删除。
+                        if (DeliveryQueuePolicy.IsOpen(m.state) || m.delivery_state == "blocked" || m.delivery_state == "pending")
+                            return "消息 " + m.id + " 仍未完成或未投递，请先处理、取消或改派后再删除项目。";
+                    }
+                }
+                return "";
+            }
+            catch (Exception ex) { return "删除前检查失败，已阻止删除：" + ex.Message; }
         }
 
         void LayoutChrome()
@@ -3324,20 +4117,8 @@ namespace AgentHub
         // ------------------------------------------------ 配置读写
         string ResolveCfgPath()
         {
-            string dir = Application.StartupPath;
-            try
-            {
-                string probe = Path.Combine(dir, ".wtest");
-                File.WriteAllText(probe, "x");
-                File.Delete(probe);
-                return Path.Combine(dir, "agents.json");
-            }
-            catch
-            {
-                string d2 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentHub");
-                Directory.CreateDirectory(d2);
-                return Path.Combine(d2, "agents.json");
-            }
+            // 与 MCP 的可写目录回退规则保持一致；AGENTHUB_BUS 只覆盖消息目录，不强行改配置位置
+            return Path.Combine(AppPaths.DataDir, "agents.json");
         }
 
         AppConfig LoadCfg()
@@ -3353,6 +4134,47 @@ namespace AgentHub
                     {
                         if (c.agents == null) c.agents = new List<AgentCfg>();
                         if (c.win == null) c.win = new WinState();
+                        if (c.ownedProcesses == null) c.ownedProcesses = new List<OwnedProcessCfg>();
+                        if (c.projects == null) c.projects = new List<ProjectCfg>();
+                        if (c.windowBindings == null) c.windowBindings = new List<WindowBindingCfg>();
+                        foreach (ProjectCfg p in c.projects)
+                        {
+                            if (p == null) continue;
+                            if (p.name == null) p.name = "";
+                            if (p.rootPath == null) p.rootPath = "";
+                            if (p.id == null) p.id = "";
+                        }
+                        foreach (WindowBindingCfg b in c.windowBindings)
+                        {
+                            if (b == null) continue;
+                            if (b.agentConfigId == null) b.agentConfigId = "";
+                            if (b.clientType == null) b.clientType = "";
+                            if (b.processPath == null) b.processPath = "";
+                            if (b.windowTitle == null) b.windowTitle = "";
+                            if (b.projectId == null) b.projectId = "";
+                        }
+
+                        // JavaScriptSerializer 无法区分“旧配置没有 autoDeliver 字段”和“显式 false”，
+                        // 所以单独读原始 JSON 的属性存在性，只给旧条目补 true，尊重用户已经做出的关闭选择。
+                        HashSet<int> legacyAuto = new HashSet<int>();
+                        try
+                        {
+                            Dictionary<string, object> root = js.DeserializeObject(txt) as Dictionary<string, object>;
+                            object agentsObj;
+                            object[] rawAgents = root != null && root.TryGetValue("agents", out agentsObj)
+                                ? agentsObj as object[] : null;
+                            if (rawAgents != null)
+                            {
+                                for (int i = 0; i < rawAgents.Length && i < c.agents.Count; i++)
+                                {
+                                    Dictionary<string, object> raw = rawAgents[i] as Dictionary<string, object>;
+                                    if (raw != null && !raw.ContainsKey("autoDeliver")) legacyAuto.Add(i);
+                                }
+                            }
+                        }
+                        catch { }
+
+                        bool changed = false;
                         for (int i = 0; i < c.agents.Count; i++)
                         {
                             AgentCfg a = c.agents[i];
@@ -3360,7 +4182,22 @@ namespace AgentHub
                             if (a.titleLike == null) a.titleLike = "";
                             if (a.args == null) a.args = "";
                             if (a.name == null) a.name = "";
+                            if (a.procName == null) a.procName = "";
+                            if (a.exe == null) a.exe = "";
+                            if (a.busId == null) a.busId = "";
+                            if (a.busId.Length == 0)
+                            {
+                                a.busId = Bus.IdOfCfg(a);
+                                changed = true;
+                            }
+                            if (legacyAuto.Contains(i)) { a.autoDeliver = true; changed = true; }
                             if (a.boxX < 0 || a.boxY < 0) BoxDefault(a);
+                        }
+                        // 只在确有迁移时立即写回，避免每次启动都重写用户配置
+                        if (changed)
+                        {
+                            try { File.WriteAllText(cfgPath, js.Serialize(c), Encoding.UTF8); }
+                            catch { }
                         }
                         return c;
                     }
@@ -3394,7 +4231,11 @@ namespace AgentHub
                     cfg.win.h = Bounds.Height;
                 }
                 JavaScriptSerializer js = new JavaScriptSerializer();
-                File.WriteAllText(cfgPath, js.Serialize(cfg), Encoding.UTF8);
+                // 配置包含项目绑定证据，和消息一样原子替换，避免宿主退出时留下半截 JSON
+                Bus.AtomicWriteText(cfgPath, js.Serialize(cfg), true);
+                // 标签新增/删除/改名后同步总线注册表；只包含稳定身份，不包含账号路径
+                Bus.WriteAgentRegistry(cfg.agents);
+                Bus.WriteProjectCatalog(cfg.projects);
             }
             catch { }
         }
@@ -3834,7 +4675,7 @@ namespace AgentHub
             {
                 AgentRuntime target = rt[i];
                 if (target == a) continue;
-                ToolStripMenuItem ti = new ToolStripMenuItem(Bus.NameOf(Bus.IdOf(target.Cfg.name)));
+                ToolStripMenuItem ti = new ToolStripMenuItem(Bus.NameOf(Bus.IdOfCfg(target.Cfg)));
                 ti.Tag = "\uE724";
                 ti.Click += delegate { SendClipboardTo(target, a); };
                 sendM.DropDownItems.Add(ti);
@@ -3847,7 +4688,7 @@ namespace AgentHub
             }
             coop.DropDownItems.Add(sendM);
 
-            string selfId = Bus.IdOf(a.Cfg.name);
+            string selfId = Bus.IdOfCfg(a.Cfg);
             ToolStripMenuItem inb = new ToolStripMenuItem("我的收件箱（" + Bus.Unread(selfId) + " 条未读）");
             ToolStripMenuItem pasteIt = new ToolStripMenuItem("粘到当前输入框");
             pasteIt.Tag = "\uE77F";
@@ -4078,6 +4919,8 @@ namespace AgentHub
         HashSet<string> baselined = new HashSet<string>();
         HashSet<string> seenIds = new HashSet<string>();
         Dictionary<string, DateTime> lastDeliverAt = new Dictionary<string, DateTime>();
+        // 同一 busId 的多个账号标签共享邮箱；记录本轮选中的标签，失败重试也沿用它
+        Dictionary<string, AgentRuntime> deliverTargets = new Dictionary<string, AgentRuntime>();
         const int DeliverCooldownSec = 60;
 
         // ---- 本地失败重投：只有粘贴校验或回车明确失败才进入这里。
@@ -4086,6 +4929,9 @@ namespace AgentHub
         {
             public List<string> ids = new List<string>();
             public int attempt;
+            public string agentId = "";
+            public string projectId = "";
+            public long hwnd;
         }
         Dictionary<string, PendingDeliver> pending = new Dictionary<string, PendingDeliver>();
         const int DeliverMaxRetry = 2;
@@ -4104,94 +4950,347 @@ namespace AgentHub
             }
             for (int i = 0; i < rt.Count; i++)
             {
-                int n = Bus.Unread(Bus.IdOf(rt[i].Cfg.name));
+                int n = Bus.Unread(Bus.IdOfCfg(rt[i].Cfg));
                 if (n != rt[i].Unread) { rt[i].Unread = n; changed = true; }
             }
             if (changed) bar.Invalidate();
             if (cfg.autoDeliver && !delivering) AutoDeliverPass();
         }
 
-        void AutoDeliverPass()
+        // 找到拥有指定 HWND 的运行时对象。一个客户端配置可托管多个窗口，不能按当前 active 猜测。
+        AgentRuntime RuntimeForHwnd(long hwnd)
         {
-            if (!Bus.Ready || !cfg.coopEnabled || !cfg.autoDeliver || rt.Count == 0) return;
             for (int i = 0; i < rt.Count; i++)
             {
                 AgentRuntime a = rt[i];
-                if (!a.Cfg.autoDeliver) continue;
-                string id = Bus.IdOf(a.Cfg.name);
-                if (id.Length == 0) continue;
-                List<BusMsg> unread = Bus.Read(id, true);
+                if (a.Hwnd.ToInt64() == hwnd) return a;
+                for (int k = 0; k < a.Docks.Count; k++)
+                    if (a.Docks[k].H.ToInt64() == hwnd) return a;
+            }
+            return null;
+        }
+
+        // 项目路由的唯一入口。存在任何项目时都禁止旧版“当前窗口/第一个同类型窗口”兜底。
+        ProjectResolveResult ChooseProjectTarget(string client, string projectId)
+        {
+            return ProjectManager.ResolveTarget(cfg.projects, cfg.windowBindings, client, projectId,
+                new HostProjectWindowProvider());
+        }
+
+        // 为兼容旧的手动重试代码保留签名，但自动投递不再允许无项目回退。
+        AgentRuntime ChooseDeliverTarget(string id, bool requireEnabled)
+        {
+            if (cfg.projects != null && cfg.projects.Count > 0) return null;
+            List<AgentRuntime> candidates = new List<AgentRuntime>();
+            for (int i = 0; i < rt.Count; i++)
+            {
+                AgentRuntime a = rt[i];
+                if (Bus.IdOfCfg(a.Cfg) != id) continue;
+                if (requireEnabled && !a.Cfg.autoDeliver) continue;
+                if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd)) continue;
+                candidates.Add(a);
+            }
+            if (candidates.Count == 0) return null;
+            if (active != null && candidates.Contains(active) && (!requireEnabled || active.Cfg.autoDeliver))
+                return active;
+            AgentRuntime last;
+            if (deliverTargets.TryGetValue(id, out last) && candidates.Contains(last) &&
+                (!requireEnabled || last.Cfg.autoDeliver)) return last;
+            for (int i = 0; i < candidates.Count; i++)
+                if (candidates[i].Cfg.autoDeliver) return candidates[i];
+            return requireEnabled ? null : candidates[0];
+        }
+
+        // 读取同一邮箱全部消息用于忙碌判断；不能只读 new，否则 read/working 会被误认为已释放。
+        List<BusMsg> ReadQueueSnapshot(string id)
+        {
+            return Bus.Read(id, false);
+        }
+
+        bool IsProjectIsolationEnabled()
+        {
+            return cfg.projects != null && cfg.projects.Count > 0;
+        }
+
+        void MarkBlocked(BusMsg m, string code, string error)
+        {
+            if (m == null || m.delivery_state == "submitted") return;
+            string prefix = code + ":";
+            // 排队和冷却不是人工阻塞：保持 pending，下一轮或前序任务完成后可以自动继续。
+            bool waiting = code == "waiting_previous_task" || code == "cooldown";
+            string deliveryState = waiting ? "pending" : "blocked";
+            if (m.delivery_state != deliveryState || m.delivery_error == null ||
+                !m.delivery_error.StartsWith(prefix, StringComparison.Ordinal))
+                Bus.UpdateDelivery(m, deliveryState, code + ": " + error, false);
+        }
+
+        void AutoDeliverPass()
+        {
+            if (!Bus.Ready || !cfg.coopEnabled || !cfg.autoDeliver || rt.Count == 0) return;
+            HashSet<string> scanned = new HashSet<string>();
+            bool isolation = IsProjectIsolationEnabled();
+            for (int i = 0; i < rt.Count; i++)
+            {
+                string id = Bus.IdOfCfg(rt[i].Cfg);
+                if (id.Length == 0 || !scanned.Add(id)) continue;
+                List<BusMsg> all = ReadQueueSnapshot(id);
+                List<BusMsg> unread = new List<BusMsg>();
+                for (int k = 0; k < all.Count; k++)
+                {
+                    BusMsg candidate = all[k];
+                    bool isWorkflow = candidate.workflow_id.Length > 0 || candidate.run_id.Length > 0;
+                    // 普通消息只投递 new；工作流消息若在回车前已被标记 read/working，
+                    // 仍需根据 delivery_state 判断。已 submitted 的消息在下方被硬性排除。
+                    if (candidate.state == "new" ||
+                        (isWorkflow && candidate.delivery_state != "submitted" &&
+                         !DeliveryQueuePolicy.IsTerminal(candidate.state)))
+                        unread.Add(candidate);
+                }
                 if (!baselined.Contains(id))
                 {
-                    // 第一次见到只记基线：宿主刚启动时别把历史未读一口气全塞进去
+                    // 第一次见到只记基线：宿主刚启动时别把历史未读一口气全塞进去。
+                    // 新协议中已 submitted 的消息即使重启也永远不会再次进入候选。
                     baselined.Add(id);
-                    for (int k = 0; k < unread.Count; k++) seenIds.Add(unread[k].id);
+                    for (int k = 0; k < unread.Count; k++)
+                    {
+                        // 工作流消息有明确 run/step，重启后必须继续路由，不能被普通历史消息基线吞掉。
+                        if (unread[k].workflow_id.Length == 0 && unread[k].run_id.Length == 0)
+                            seenIds.Add(unread[k].id);
+                    }
                     PasteLog("baseline " + id + "=" + unread.Count);
                     continue;
                 }
-                List<BusMsg> fresh = new List<BusMsg>();
+
                 for (int k = 0; k < unread.Count; k++)
                 {
                     BusMsg m = unread[k];
-                    if (seenIds.Contains(m.id)) continue;
-                    // note 只亮角标，不花对方那一轮推理
-                    if (m.type == "note") { seenIds.Add(m.id); continue; }
-                    fresh.Add(m);
+                    if (m.delivery_state == "submitted") { seenIds.Add(m.id); continue; }
+                    bool workflowMessage = m.workflow_id.Length > 0 || m.run_id.Length > 0;
+                    // 工作流消息由 Run.messageId 跟踪；重启后即使已读过或首次建基线，也必须继续路由。
+                    if (seenIds.Contains(m.id) && m.delivery_state != "blocked" && !workflowMessage) continue;
+                    if (m.type == "note")
+                    {
+                        seenIds.Add(m.id);
+                        if (m.project_id.Length > 0)
+                        {
+                            ProjectResolveResult nr = ChooseProjectTarget(id, m.project_id);
+                            if (!nr.Ok) MarkBlocked(m, nr.Code, nr.Error);
+                        }
+                        continue;
+                    }
+
+                    if (isolation && m.project_id.Length == 0)
+                    {
+                        MarkBlocked(m, "project_missing", "未分配项目；请在协同中心明确指定项目，禁止猜测目录或改投当前窗口");
+                        continue;
+                    }
+
+                    AgentRuntime a = null;
+                    ProjectResolveResult route = null;
+                    string routeKey = id;
+                    if (isolation)
+                    {
+                        route = ChooseProjectTarget(id, m.project_id);
+                        routeKey = DeliveryQueuePolicy.Key(id, m.project_id);
+                        if (!route.Ok)
+                        {
+                            MarkBlocked(m, route.Code, route.Error);
+                            continue;
+                        }
+                        if (route.Project != null && route.Project.deliveryPaused)
+                        {
+                            MarkBlocked(m, "project_paused", "项目队列已暂停；请在项目与窗口界面明确恢复");
+                            continue;
+                        }
+                        a = RuntimeForHwnd(route.Binding.hwnd);
+                        if (a == null && !string.IsNullOrEmpty(route.Binding.agentConfigId))
+                        {
+                            // 允许绑定“尚未接入 Dock”的可见窗口；只按明确的 agentConfigId 找运行时。
+                            for (int rIndex = 0; rIndex < rt.Count; rIndex++)
+                                if (rt[rIndex].Cfg.id == route.Binding.agentConfigId) { a = rt[rIndex]; break; }
+                        }
+                        if (a == null && rt.Count > 0 && string.IsNullOrEmpty(route.Binding.agentConfigId))
+                        {
+                            for (int rIndex = 0; rIndex < rt.Count; rIndex++)
+                                if (Bus.IdOfCfg(rt[rIndex].Cfg) == id) { a = rt[rIndex]; break; }
+                        }
+                        if (a == null)
+                        {
+                            MarkBlocked(m, "runtime_missing", "目标窗口所属 Agent 配置不存在，请重新绑定");
+                            continue;
+                        }
+                        if (!a.Cfg.autoDeliver)
+                        {
+                            MarkBlocked(m, "auto_deliver_disabled", "该窗口所属 Agent 已关闭自动投递");
+                            continue;
+                        }
+                        if (a.Hwnd.ToInt64() != route.Binding.hwnd)
+                        {
+                            IntPtr targetHwnd = new IntPtr(route.Binding.hwnd);
+                            DockWin targetDock = a.Find(targetHwnd);
+                            if (targetDock == null) targetDock = a.Add(targetHwnd);
+                            // 只切换到已经通过证据校验的绑定 HWND，不重新枚举或猜测其他窗口。
+                            a.Hwnd = targetDock.H;
+                            uint targetPid = 0;
+                            N.GetWindowThreadProcessId(targetDock.H, out targetPid);
+                            a.Pid = (int)targetPid;
+                            bar.ActiveIndex = rt.IndexOf(a);
+                        }
+                    }
+                    else
+                    {
+                        a = ChooseDeliverTarget(id, true);
+                        if (a == null) { MarkBlocked(m, "target_unbound", "没有可用的同类型 Agent 窗口"); continue; }
+                    }
+
+                    if (IsTrae(a) && !TraeDeliveryReady(a, false))
+                    {
+                        MarkBlocked(m, "calibration_required", "目标 Trae 窗口尚未校准输入框");
+                        a.BlockedDeliveryIds.Add(m.id);
+                        continue;
+                    }
+
+                    if (isolation && DeliveryQueuePolicy.HasRunningTask(ConvertQueue(all), m.project_id, m.id))
+                    {
+                        MarkBlocked(m, "waiting_previous_task", "同项目前一任务尚未 done/failed，按顺序排队，不插入当前输入框");
+                        continue;
+                    }
+
+                    DateTime last = lastDeliverAt.ContainsKey(routeKey) ? lastDeliverAt[routeKey] : DateTime.MinValue;
+                    bool workflowStep = m.workflow_id.Length > 0 || m.run_id.Length > 0;
+                    if (!workflowStep && (DateTime.Now - last).TotalSeconds < DeliverCooldownSec)
+                    {
+                        MarkBlocked(m, "cooldown", "普通通知处于 60 秒冷却，稍后合并投递");
+                        continue;
+                    }
+
+                    // 工作流步骤绝不合并，避免丢失 run/step 与消息 ID 的一一关联。
+                    List<BusMsg> batch = new List<BusMsg>();
+                    batch.Add(m);
+                    if (!workflowStep)
+                    {
+                        for (int j = k + 1; j < unread.Count && batch.Count < 8; j++)
+                        {
+                            BusMsg other = unread[j];
+                            if (other.state != "new" || other.type == "note") continue;
+                            if (other.delivery_state == "submitted" || seenIds.Contains(other.id)) continue;
+                            if (other.project_id != m.project_id ||
+                                other.workflow_id.Length > 0 || other.run_id.Length > 0) continue;
+                            batch.Add(other);
+                        }
+                    }
+
+                    for (int j = 0; j < batch.Count; j++)
+                    {
+                        seenIds.Add(batch[j].id);
+                        if (batch[j].delivery_attempts == 0)
+                            Bus.UpdateDelivery(batch[j], "pending", "", true);
+                    }
+                    lastDeliverAt[routeKey] = DateTime.Now;
+                    deliverTargets[routeKey] = a;
+                    DeliverBatch(a, batch, false, routeKey);
+                    return; // 一轮只操作一个前台窗口
                 }
-                if (fresh.Count == 0) continue;
-                DateTime last = lastDeliverAt.ContainsKey(id) ? lastDeliverAt[id] : DateTime.MinValue;
-                if ((DateTime.Now - last).TotalSeconds < DeliverCooldownSec)
-                {
-                    PasteLog("cooldown " + id + " fresh=" + fresh.Count);
-                    continue;
-                }
-                for (int k = 0; k < fresh.Count; k++) seenIds.Add(fresh[k].id);
-                lastDeliverAt[id] = DateTime.Now;
-                DeliverBatch(a, fresh, false);
-                return;  // 一轮只投一个 agent，避免几个客户端连环抢前台
             }
         }
 
-        // 每轮总线扫描只重试本地明确失败的消息；远端未标记不再被视为投递失败
+        List<QueueTask> ConvertQueue(List<BusMsg> messages)
+        {
+            List<QueueTask> list = new List<QueueTask>();
+            for (int i = 0; i < messages.Count; i++)
+            {
+                BusMsg m = messages[i];
+                QueueTask q = new QueueTask();
+                q.Id = m.id;
+                q.ProjectId = m.project_id;
+                q.Type = m.type;
+                q.State = m.state;
+                q.DeliveryState = m.delivery_state;
+                list.Add(q);
+            }
+            return list;
+        }
+
+        // 每轮总线扫描只重试本地明确失败的消息；项目消息始终沿原 HWND/项目路由。
         void CheckPendingDeliver()
         {
-            if (pending.Count == 0) return;
-            foreach (string id in new List<string>(pending.Keys))
+            if (pending.Count == 0 || delivering) return;
+            foreach (string queueKey in new List<string>(pending.Keys))
             {
-                PendingDeliver p = pending[id];
-                AgentRuntime a = null;
-                for (int i = 0; i < rt.Count; i++) if (Bus.IdOf(rt[i].Cfg.name) == id) { a = rt[i]; break; }
-                if (a == null) { pending.Remove(id); continue; }
-                if (!a.Cfg.autoDeliver) continue;
-                // 还在 new 的才算没处理
+                PendingDeliver p = pending[queueKey];
                 List<BusMsg> still = new List<BusMsg>();
-                List<BusMsg> unread = Bus.Read(id, true);
-                for (int k = 0; k < unread.Count; k++)
-                    if (p.ids.Contains(unread[k].id)) still.Add(unread[k]);
+                List<BusMsg> all = Bus.Read(p.agentId, false);
+                for (int k = 0; k < all.Count; k++)
+                {
+                    BusMsg m = all[k];
+                    if (!p.ids.Contains(m.id)) continue;
+                    if (m.delivery_state == "submitted" || DeliveryQueuePolicy.IsTerminal(m.state)) continue;
+                    still.Add(m);
+                }
                 if (still.Count == 0)
                 {
-                    PasteLog("local retry canceled " + id + "：消息已被处理");
-                    pending.Remove(id);
+                    pending.Remove(queueKey);
                     continue;
                 }
                 if (p.attempt >= DeliverMaxRetry)
                 {
-                    PasteLog("local retry exhausted " + id + " still=" + still.Count + "，放弃重投");
-                    pending.Remove(id);
+                    foreach (BusMsg m in still)
+                        MarkBlocked(m, "retry_exhausted", "本地投递重试次数已用尽，请检查窗口后手动继续");
+                    pending.Remove(queueKey);
                     continue;
                 }
+
+                AgentRuntime a = null;
+                if (IsProjectIsolationEnabled() && p.projectId.Length > 0)
+                {
+                    ProjectResolveResult route = ChooseProjectTarget(p.agentId, p.projectId);
+                    if (!route.Ok)
+                    {
+                        foreach (BusMsg m in still) MarkBlocked(m, route.Code, route.Error);
+                        pending.Remove(queueKey);
+                        continue;
+                    }
+                    a = RuntimeForHwnd(route.Binding.hwnd);
+                    if (a == null) continue;
+                    if (a.Hwnd.ToInt64() != route.Binding.hwnd)
+                    {
+                        DockWin dock = a.Find(new IntPtr(route.Binding.hwnd));
+                        if (dock == null) continue;
+                        a.Hwnd = dock.H;
+                        uint retryPid = 0;
+                        N.GetWindowThreadProcessId(dock.H, out retryPid);
+                        a.Pid = (int)retryPid;
+                    }
+                }
+                else
+                {
+                    a = ChooseDeliverTarget(p.agentId, false);
+                    AgentRuntime preferred;
+                    if (deliverTargets.TryGetValue(queueKey, out preferred) && preferred != null && rt.Contains(preferred))
+                        a = preferred;
+                }
+                if (a == null) continue;
                 p.attempt++;
-                PasteLog("local retry " + id + " attempt=" + p.attempt + " still=" + still.Count);
-                lastDeliverAt[id] = DateTime.Now;
-                DeliverBatch(a, still, true);
+                foreach (BusMsg m in still) Bus.UpdateDelivery(m, "pending", "本地明确失败后的第 " + p.attempt + " 次重试", true);
+                PasteLog("local retry " + queueKey + " attempt=" + p.attempt + " still=" + still.Count);
+                lastDeliverAt[queueKey] = DateTime.Now;
+                DeliverBatch(a, still, true, queueKey);
                 return;
             }
         }
 
-        void DeliverBatch(AgentRuntime a, List<BusMsg> list, bool retry)
+        string QueueKeyOf(AgentRuntime a, List<BusMsg> list)
+        {
+            string client = Bus.IdOfCfg(a.Cfg);
+            if (list != null && list.Count > 0 && IsProjectIsolationEnabled())
+                return DeliveryQueuePolicy.Key(client, list[0].project_id);
+            return client;
+        }
+
+        void DeliverBatch(AgentRuntime a, List<BusMsg> list, bool retry, string queueKey = null)
         {
             if (a == null || list == null || list.Count == 0) return;
-            string selfId = Bus.IdOf(a.Cfg.name);
+            string selfId = Bus.IdOfCfg(a.Cfg);
             delivering = true;
             try
             {
@@ -4224,25 +5323,46 @@ namespace AgentHub
                 bool ok = DeliverPaste(a, txt);
                 if (ok)
                 {
-                    // 回车已明确发出即结束本地投递；远端任务执行多久都不触发重复消息
-                    pending.Remove(selfId);
-                    for (int k = 0; k < list.Count; k++) a.BlockedDeliveryIds.Remove(list[k].id);
+                    // 回车已明确发出即结束本地投递；远端任务执行多久都不触发重复消息。
+                    // 逐条持久化 submitted，宿主重启后也不会再次进入候选。
+                    for (int k = 0; k < list.Count; k++)
+                    {
+                        Bus.UpdateDelivery(list[k], "submitted", "", false);
+                        a.BlockedDeliveryIds.Remove(list[k].id);
+                    }
+                    pending.Remove(QueueKeyOf(a, list));
                     return;
                 }
                 if (!TraeDeliveryReady(a, false))
                 {
                     // 未校准不是可盲目重试的点击失败：保留这些 id，校准成功后再重新排队
-                    pending.Remove(selfId);
-                    for (int k = 0; k < list.Count; k++) a.BlockedDeliveryIds.Add(list[k].id);
+                    pending.Remove(QueueKeyOf(a, list));
+                    for (int k = 0; k < list.Count; k++)
+                    {
+                        a.BlockedDeliveryIds.Add(list[k].id);
+                        MarkBlocked(list[k], "calibration_required", "目标窗口未确认输入框");
+                    }
                     PasteLog("delivery blocked until Trae calibration -> " + selfId);
                     return;
                 }
+                for (int k = 0; k < list.Count; k++)
+                    Bus.UpdateDelivery(list[k], "pending", "本地粘贴或回车校验失败，等待有限重试", false);
                 PendingDeliver p = new PendingDeliver();
-                p.attempt = retry && pending.ContainsKey(selfId) ? pending[selfId].attempt : 0;
+                // CheckPendingDeliver 已在调用前递增次数；这里必须保留，否则重试上限永远停在 0
+                queueKey = queueKey ?? QueueKeyOf(a, list);
+                p.attempt = pending.ContainsKey(queueKey) ? pending[queueKey].attempt : 0;
+                p.agentId = selfId;
+                p.projectId = list[0].project_id;
+                p.hwnd = a.Hwnd.ToInt64();
                 for (int k = 0; k < list.Count; k++) p.ids.Add(list[k].id);
-                pending[selfId] = p;
+                pending[queueKey] = p;
             }
-            catch (Exception ex) { PasteLog("deliver fail -> " + selfId + " " + ex.GetType().Name + " " + ex.Message); }
+            catch (Exception ex)
+            {
+                PasteLog("deliver fail -> " + selfId + " " + ex.GetType().Name + " " + ex.Message);
+                for (int k = 0; k < list.Count; k++)
+                    Bus.UpdateDelivery(list[k], "pending", ex.GetType().Name + ": " + ex.Message, false);
+            }
             finally { delivering = false; }
         }
 
@@ -4321,7 +5441,7 @@ namespace AgentHub
                 a.CalibratedDock = a.Find(a.Hwnd);
                 a.CalibratedBoxX = a.Cfg.boxX;
                 a.CalibratedBoxY = a.Cfg.boxY;
-                string id = Bus.IdOf(a.Cfg.name);
+                string id = Bus.IdOfCfg(a.Cfg);
                 // 仅重新排队“因未校准而阻断”的消息，已经成功投递的历史消息不会重发
                 foreach (string blockedId in a.BlockedDeliveryIds) seenIds.Remove(blockedId);
                 a.BlockedDeliveryIds.Clear();
@@ -4388,11 +5508,106 @@ namespace AgentHub
             MessageBox.Show(this, sb.ToString(), "协同自检");
         }
 
-        // 自动投递专用的精简版粘贴：不做 UIA 读回校验（那一步在 Chromium 里会卡几十秒，
-        // 会把宿主的主线程拖死），点击位置记住上一次成功的坐标，回车用 SendKeys。
+        // 自动投递：点击位置记住上一次成功坐标；粘贴前后优先轻量读取焦点输入框，
+        // 只有确认原本为空且文本已落地时才回车，避免误发草稿或重复粘贴。
         Dictionary<string, Point> clickMemo = new Dictionary<string, Point>();
 
         bool DeliverPaste(AgentRuntime a, string text)
+        {
+            // 只恢复调用前能读到的剪贴板；若原来是非文本数据，也尽量整体放回，避免覆盖文件复制等内容
+            string oldText = null;
+            bool hadText = false;
+            IDataObject oldData = null;
+            try
+            {
+                if (Clipboard.ContainsText()) { oldText = Clipboard.GetText(); hadText = true; }
+                else oldData = Clipboard.GetDataObject();
+            }
+            catch { }
+            try { return DeliverPasteCore(a, text); }
+            finally
+            {
+                // 任何提前返回/异常路径都不能让 Ctrl 等修饰键停留在按下状态
+                ReleasePasteModifiers();
+                try
+                {
+                    if (hadText) Clipboard.SetText(oldText ?? "");
+                    else if (oldData != null) Clipboard.SetDataObject(oldData, true);
+                }
+                catch { /* 剪贴板被其他进程占用时不影响主流程 */ }
+            }
+        }
+
+        // SendKeys 在某些桌面/远程输入环境中可能不恢复修饰键；投递前后显式发送 key-up 兜底
+        static void ReleasePasteModifiers()
+        {
+            try
+            {
+                N.keybd_event(0x11, 0, 2, IntPtr.Zero); // Ctrl
+                N.keybd_event(0x10, 0, 2, IntPtr.Zero); // Shift
+                N.keybd_event(0x12, 0, 2, IntPtr.Zero); // Alt
+            }
+            catch { }
+        }
+
+        // 显式 Ctrl+组合键；结束后必须收到 key-up，避免污染后续 Ctrl+V / Enter
+        void PasteCtrlKey(byte vk, int holdMs = 40)
+        {
+            ReleasePasteModifiers();
+            try
+            {
+                N.keybd_event(0x11, 0, 0, IntPtr.Zero);
+                N.keybd_event(vk, 0, 0, IntPtr.Zero);
+                System.Threading.Thread.Sleep(holdMs);
+                N.keybd_event(vk, 0, 2, IntPtr.Zero);
+                System.Threading.Thread.Sleep(30);
+                N.keybd_event(0x11, 0, 2, IntPtr.Zero);
+            }
+            finally { ReleasePasteModifiers(); }
+        }
+
+        void PasteEndKey()
+        {
+            ReleasePasteModifiers();
+            N.keybd_event(0x23, 0, 0, IntPtr.Zero); // End
+            System.Threading.Thread.Sleep(30);
+            N.keybd_event(0x23, 0, 2, IntPtr.Zero);
+            ReleasePasteModifiers();
+        }
+
+        bool TargetForeground(AgentRuntime a)
+        {
+            if (a == null || a.Hwnd == IntPtr.Zero) return false;
+            IntPtr fg = N.GetForegroundWindow();
+            if (fg == a.Hwnd) return true;
+            // 某些 Electron 版本的前台顶层窗口可能是同应用的另一个已绑定窗口
+            return fg != IntPtr.Zero && a.Find(fg) != null;
+        }
+
+        // 清空剪贴板后全选复制，避免把旧剪贴板内容误当成焦点区域里的文字。
+        // false 表示快捷键或剪贴板本身失败，调用方必须中止，不能把空字符串当成“输入框为空”。
+        bool TryReadSelectedText(out string text)
+        {
+            text = "";
+            try
+            {
+                Clipboard.Clear();
+                uint copySeq = N.GetClipboardSequenceNumber();
+                System.Threading.Thread.Sleep(80);
+                PasteCtrlKey(0x41, 100); // Ctrl+A
+                System.Threading.Thread.Sleep(150);
+                PasteCtrlKey(0x43, 100); // Ctrl+C
+                System.Threading.Thread.Sleep(230);
+                // 序列号不变说明复制命令没有更新剪贴板。此时无法区分“输入框为空”和
+                // “Ctrl+C 根本没生效”，必须返回失败让调用方中止，不能把空文本当成空草稿。
+                if (N.GetClipboardSequenceNumber() == copySeq) return false;
+                if (Clipboard.ContainsText()) text = Clipboard.GetText() ?? "";
+                return true;
+            }
+            catch { return false; }
+        }
+
+        bool DeliverPasteCore(AgentRuntime a, string text)
         {
             if (a == null) return false;
             string key = a.Cfg.name;
@@ -4429,10 +5644,17 @@ namespace AgentHub
             a.Detached = false;
             ShowWindow_(a);
             N.AllowSetForegroundWindow(-1);
-            N.SetForegroundWindow(a.Hwnd);
+            // 自动投递常由后台定时器触发，单用 SetForegroundWindow 可能被前台锁拒绝；
+            // 复用窗口接管流程的前台线程附着逻辑，避免“窗口可见但键盘仍发给别的程序”
+            N.ForceForeground(a.Hwnd);
             Application.DoEvents();
             System.Threading.Thread.Sleep(400);
             S("show");
+            if (!TargetForeground(a))
+            {
+                PasteLog("deliver abort -> " + key + " 目标客户端未处于前台，禁止发送按键");
+                return false;
+            }
 
             // 一次投递内本地探测多个高度（零 token、无副作用）：先按校准点，再依次往上换档。
             // 每档都"点一下 → 粘贴 → Ctrl+A/Ctrl+C 读回比对"，只有文本真的进了输入框才按回车发送，
@@ -4449,12 +5671,19 @@ namespace AgentHub
             for (int ci = 0; ci < cand.Length; ci++)
             {
                 double ry = Math.Max(0.30, cand[ci]);
-                if (ci == 0 && clickMemo.ContainsKey(memoKey)) pt = clickMemo[memoKey];
+                N.RECT wr = new N.RECT();
+                bool hasRect = N.GetWindowRect(a.Hwnd, out wr) && wr.Right > wr.Left && wr.Bottom > wr.Top;
+                Point expected = Point.Empty;
+                if (hasRect)
+                    expected = new Point(wr.Left + (int)((wr.Right - wr.Left) * baseRx), wr.Top + (int)((wr.Bottom - wr.Top) * ry));
+                // 缓存只在同一 HWND 且窗口位置/大小未变时使用；移动、缩放后必须重新计算
+                if (ci == 0 && clickMemo.ContainsKey(memoKey) && hasRect &&
+                    Math.Abs(clickMemo[memoKey].X - expected.X) <= 2 &&
+                    Math.Abs(clickMemo[memoKey].Y - expected.Y) <= 2)
+                    pt = clickMemo[memoKey];
                 else
                 {
-                    N.RECT wr = new N.RECT();
-                    if (N.GetWindowRect(a.Hwnd, out wr) && wr.Right > wr.Left && wr.Bottom > wr.Top)
-                        pt = new Point(wr.Left + (int)((wr.Right - wr.Left) * baseRx), wr.Top + (int)((wr.Bottom - wr.Top) * ry));
+                    if (hasRect) pt = expected;
                     else
                     {
                         Rectangle cr2 = ContentScreenRect();
@@ -4465,9 +5694,30 @@ namespace AgentHub
                 S("pt" + ci);
                 PasteClick(pt.X, pt.Y);
                 S("click" + ci);
-                N.SetForegroundWindow(a.Hwnd);
+                N.ForceForeground(a.Hwnd);
                 System.Threading.Thread.Sleep(220);
                 S("fg" + ci);
+                if (!TargetForeground(a))
+                {
+                    PasteLog("deliver abort -> " + key + " 点击后前台窗口已改变，停止后续按键");
+                    return false;
+                }
+                string existing;
+                bool canReadExisting = TryReadFocusedText(a.Hwnd, out existing);
+                if (!canReadExisting) canReadExisting = TryReadSelectedText(out existing);
+                if (!canReadExisting)
+                {
+                    PasteLog("deliver abort -> " + key + " 无法确认焦点区域是否为空，停止粘贴");
+                    // 回退读回可能已经执行过 Ctrl+A；即使读取失败也要收起选区，避免用户随后输入覆盖草稿
+                    PasteEndKey();
+                    return false;
+                }
+                if (NormText(existing).Length > 0)
+                {
+                    PasteLog("deliver abort -> " + key + " 焦点区域已有内容，可能是草稿或正文；不覆盖、不回车");
+                    PasteEndKey();
+                    return false;
+                }
                 try { Clipboard.SetText(text == null ? "" : text); }
                 catch (Exception ex) { PasteLog("deliver 剪贴板失败 " + ex.Message); return false; }
                 S("clip" + ci);
@@ -4477,38 +5727,69 @@ namespace AgentHub
                 // 清空预置文本再读回：否则点空时 Ctrl+C 不改变剪贴板，会把旧文本误判为粘贴成功
                 try { Clipboard.Clear(); }
                 catch (Exception ex) { PasteLog("deliver 清空剪贴板失败 " + ex.Message); return false; }
-                // 落地校验：Ctrl+A 全选、Ctrl+C 复制回来比一比。选中后必须用 End 收起选区，
-                // 否则回车会把整段选中内容替换掉。
+                // 落地校验：优先直接读取焦点输入框，避免 Ctrl+C 模拟失效造成误判和重复粘贴；
+                // 读不到时才回退到 Ctrl+A/C 剪贴板读回。
                 try
                 {
-                    System.Windows.Forms.SendKeys.SendWait("^a");
-                    System.Threading.Thread.Sleep(150);
-                    System.Windows.Forms.SendKeys.SendWait("^c");
-                    System.Threading.Thread.Sleep(230);
                     string probe = null;
-                    try { if (Clipboard.ContainsText()) probe = Clipboard.GetText(); }
-                    catch { }
+                    bool hasProbeText = false;
+                    bool readDirect = TryReadFocusedText(a.Hwnd, out probe);
+                    if (readDirect)
+                    {
+                        hasProbeText = NormText(probe).Length > 0;
+                    }
+                    else
+                    {
+                        uint beforeCopy = N.GetClipboardSequenceNumber();
+                        PasteCtrlKey(0x41, 100); // Ctrl+A
+                        System.Threading.Thread.Sleep(150);
+                        PasteCtrlKey(0x43, 100); // Ctrl+C
+                        System.Threading.Thread.Sleep(230);
+                        if (N.GetClipboardSequenceNumber() == beforeCopy)
+                        {
+                            // 粘贴后无法读回校验：必须停止，不能换一个点击位置再粘同一段文本。
+                            PasteLog("deliver abort -> " + key + " 粘贴后复制读回未更新剪贴板，无法确认落地");
+                            PasteEndKey();
+                            return false;
+                        }
+                        try
+                        {
+                            hasProbeText = Clipboard.ContainsText();
+                            if (hasProbeText) probe = Clipboard.GetText();
+                        }
+                        catch { }
+                    }
                     string got = NormText(probe);
                     landed = want.Length > 0 && (got == want || (got.Length >= 40 && want.IndexOf(got.Substring(0, 40)) >= 0));
+                    if (!landed)
+                    {
+                        // 读回非空但不是刚投递的文本：可能是用户原有草稿，也可能是焦点在别处。
+                        // 一律不删除、不继续点击其他区域，避免破坏未发送内容。
+                        bool uncertain = hasProbeText && got.Length > 0;
+                        if (uncertain)
+                        {
+                            PasteLog("deliver abort -> " + key + " 读回到非预期文本，可能存在原草稿；不清理、不回车");
+                            PasteEndKey();
+                            return false;
+                        }
+                    }
                 }
-                catch (Exception ex) { PasteLog("deliver verify fail " + ex.Message); }
+                catch (Exception ex) { PasteLog("deliver verify fail " + ex.Message); return false; }
                 S("verify" + ci);
                 if (landed) { PasteLog("deliver hit -> " + key + " ry=" + ry.ToString("0.###") + " click=" + pt.X + "," + pt.Y); break; }
-                // 这一档没落进输入框：清掉可能粘进去的残留（页面上 Del 不生效，输入框里能清干净），换下一档
+                // 只有读回为空才允许换一档；不再对未知编辑区执行 Ctrl+A / Delete
                 PasteLog("deliver miss -> " + key + " ry=" + ry.ToString("0.###") + " click=" + pt.X + "," + pt.Y);
-                try { System.Windows.Forms.SendKeys.SendWait("{DELETE}"); } catch { }
-                System.Threading.Thread.Sleep(120);
             }
             if (!landed)
             {
                 PasteLog("deliver MISS -> " + key + " 候选位置都未通过输入框校验，本次不发");
+                PasteEndKey();
                 return false;
             }
-            try { System.Windows.Forms.SendKeys.SendWait("{END}"); }
-            catch { }
+            PasteEndKey();
             System.Threading.Thread.Sleep(80);
-            // 回车发送：SendKeys 比 keybd_event 的 VK_RETURN 更能在 Electron 输入框里触发发送
-            try { System.Windows.Forms.SendKeys.SendWait("{ENTER}"); }
+            // 回车发送与粘贴一样走显式 keybd_event，避免 SendKeys 留下修饰键或受输入法状态影响
+            try { PasteEnter(false); }
             catch (Exception ex)
             {
                 PasteLog("deliver enter fail " + ex.Message);
@@ -4538,8 +5819,9 @@ namespace AgentHub
                 MessageBox.Show(this, "剪贴板里没有文字。先把要发的内容复制一下，再来发。", "协同");
                 return;
             }
-            string to = Bus.IdOf(target.Cfg.name);
-            string from = Bus.IdOf(self != null ? self.Cfg.name : (active != null ? active.Cfg.name : ""));
+            string to = Bus.IdOfCfg(target.Cfg);
+            string from = self != null ? Bus.IdOfCfg(self.Cfg)
+                : (active != null ? Bus.IdOfCfg(active.Cfg) : "");
             string subj = txt.Replace("\r", "").Split('\n')[0];
             if (subj.Length > 40) subj = subj.Substring(0, 40) + "…";
             BusMsg m = Bus.Send(from, to, "task", subj, txt, null, "");
@@ -4564,10 +5846,10 @@ namespace AgentHub
             try { if (Clipboard.ContainsText()) txt = Clipboard.GetText(); }
             catch { }
             if (txt.Trim().Length == 0) return;
-            string to = Bus.IdOf(target.Cfg.name);
+            string to = Bus.IdOfCfg(target.Cfg);
             string from = "";
             for (int i = 0; i < rt.Count; i++)
-                if (rt[i] != target) { from = Bus.IdOf(rt[i].Cfg.name); break; }
+                if (rt[i] != target) { from = Bus.IdOfCfg(rt[i].Cfg); break; }
             string subj = txt.Replace("\r", "").Split('\n')[0];
             if (subj.Length > 40) subj = subj.Substring(0, 40) + "…";
             BusMsg m = Bus.Send(from, to, "task", subj, txt, null, "");
@@ -4583,7 +5865,7 @@ namespace AgentHub
         void PasteLatestTo(AgentRuntime a, bool send)
         {
             if (a == null) return;
-            BusMsg m = Bus.LatestUnread(Bus.IdOf(a.Cfg.name));
+            BusMsg m = Bus.LatestUnread(Bus.IdOfCfg(a.Cfg));
             if (m == null)
             {
                 MessageBox.Show(this, "收件箱里没有未读消息。", "协同");
@@ -4594,7 +5876,7 @@ namespace AgentHub
             {
                 List<BusMsg> one = new List<BusMsg>();
                 one.Add(m);
-                lastDeliverAt[Bus.IdOf(a.Cfg.name)] = DateTime.Now;
+                lastDeliverAt[Bus.IdOfCfg(a.Cfg)] = DateTime.Now;
                 clickMemo.Remove(ClickMemoKey(a));   // 手动投递：仅清当前窗口缓存，不影响其他 Trae 窗口
                 DeliverBatch(a, one, false);
             }
@@ -4650,7 +5932,7 @@ namespace AgentHub
                     retry.Start();
                     return;
                 }
-                MessageBox.Show(this, "没找到 " + Bus.NameOf(Bus.IdOf(a.Cfg.name)) +
+                MessageBox.Show(this, "没找到 " + Bus.NameOf(Bus.IdOfCfg(a.Cfg)) +
                     " 的窗口，正在唤起它的主窗口。\r\n等界面出来后，再点一次「粘到输入框」。", "协同");
                 return;
             }
@@ -4752,11 +6034,13 @@ namespace AgentHub
         // 回车（ctrl=true 时 Ctrl+Enter）
         void PasteEnter(bool ctrl)
         {
+            ReleasePasteModifiers();
             if (ctrl) N.keybd_event(0x11, 0, 0, IntPtr.Zero);
             N.keybd_event(0x0D, 0, 0, IntPtr.Zero);
             System.Threading.Thread.Sleep(40);
             N.keybd_event(0x0D, 0, 2, IntPtr.Zero);
             if (ctrl) N.keybd_event(0x11, 0, 2, IntPtr.Zero);
+            ReleasePasteModifiers();
         }
 
         void PasteClick(int x, int y)
@@ -4771,11 +6055,8 @@ namespace AgentHub
         // Ctrl+V（0x11=Ctrl，0x56=V）；keybd_event 比 SendKeys 更少受输入法状态影响
         void PasteCtrlV()
         {
-            N.keybd_event(0x11, 0, 0, IntPtr.Zero);
-            N.keybd_event(0x56, 0, 0, IntPtr.Zero);
-            System.Threading.Thread.Sleep(40);
-            N.keybd_event(0x56, 0, 2, IntPtr.Zero);
-            N.keybd_event(0x11, 0, 2, IntPtr.Zero);
+            // 先松开所有修饰键，再执行完整 Ctrl+V，避免上一次 SendKeys 留下卡住的 Ctrl
+            PasteCtrlKey(0x56, 60);
         }
 
         // UIA 在宿主进程里可能一卡就是几十秒（Chromium 没开无障碍树），所以放到后台线程里调，
@@ -4840,6 +6121,48 @@ namespace AgentHub
             catch { return false; }
         }
 
+        // 读取当前焦点控件文本。Win32 能读时不需要 Ctrl+A/C，既不会改变选区，
+        // 也避免某些 Chromium/远程桌面环境对模拟 Ctrl+C 不响应而导致重复粘贴。
+        bool TryReadFocusedText(IntPtr hwnd, out string text)
+        {
+            text = "";
+            try
+            {
+                uint pid;
+                uint tid = N.GetWindowThreadProcessId(hwnd, out pid);
+                N.GUITHREADINFO info = new N.GUITHREADINFO();
+                info.cbSize = Marshal.SizeOf(typeof(N.GUITHREADINFO));
+                if (tid == 0 || !N.GetGUIThreadInfo(tid, ref info) || info.hwndFocus == IntPtr.Zero)
+                    return false;
+                IntPtr focus = info.hwndFocus;
+
+                // 这里不调用 UIA TextPattern：Chromium 的无障碍文本读取曾可能卡住几十秒。
+                // 跨进程使用带超时的 SendMessageTimeout，目标卡死时不能拖死宿主投递线程。
+                IntPtr msgLen;
+                if (N.SendMessageTimeout(focus, N.WM_GETTEXTLENGTH, IntPtr.Zero, null,
+                    N.SMTO_ABORTIFHUNG, 300, out msgLen) == IntPtr.Zero) return false;
+                int len = msgLen.ToInt32();
+                if (len < 0) len = 0;
+                if (len > 0)
+                {
+                    StringBuilder sb = new StringBuilder(len + 2);
+                    IntPtr copied;
+                    if (N.SendMessageTimeout(focus, N.WM_GETTEXT, (IntPtr)(len + 2), sb,
+                        N.SMTO_ABORTIFHUNG, 500, out copied) == IntPtr.Zero) return false;
+                    if (copied.ToInt32() > 0 || sb.Length > 0) { text = sb.ToString(); return true; }
+                    return false;
+                }
+
+                // 空 Edit 也必须返回“读取成功且为空”，不能把“读不到”误当空输入框
+                StringBuilder cls = new StringBuilder(256);
+                if (N.GetClassName(focus, cls, cls.Capacity) > 0 &&
+                    cls.ToString().IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                return false;
+            }
+            catch { return false; }
+        }
+
         // 读输入框当前内容（能读就用来核对粘贴是否真的进去了；读不到返回空）
         string ReadInputValue(IntPtr hwnd)
         {
@@ -4892,13 +6215,22 @@ namespace AgentHub
         static bool IsTrae(AgentRuntime a)
         {
             if (a == null || a.Cfg == null) return false;
-            return Bus.IdOf(a.Cfg.name) == "trae" ||
-                string.Equals(ProcOf(a.Cfg), "Trae CN", StringComparison.OrdinalIgnoreCase);
+            // 不依赖可修改的显示名：规范 busId、进程名和真实 exe 任一能确认即可
+            if (Bus.IdOfCfg(a.Cfg) == "trae") return true;
+            if (ProcOf(a.Cfg).IndexOf("trae", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            try
+            {
+                string exe = a.Cfg.exe ?? "";
+                if (exe.Length == 0 && a.Pid > 0) exe = N.ExeOfPid(a.Pid);
+                return Path.GetFileNameWithoutExtension(exe).IndexOf("trae", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
         }
 
         static string ClickMemoKey(AgentRuntime a)
         {
-            return a.Cfg.name + "@" + a.Hwnd.ToInt64().ToString("X");
+            // 显示名可以随意改；缓存按稳定 busId + 窗口句柄隔离，避免改名后误用旧坐标
+            return Bus.IdOfCfg(a.Cfg) + "@" + a.Hwnd.ToInt64().ToString("X");
         }
 
         bool TraeDeliveryReady(AgentRuntime a, bool notify)
@@ -5037,6 +6369,17 @@ namespace AgentHub
                 SaveCfg();
             };
             popup.InstallRequested += InstallConnector;
+            popup.ProjectCenterRequested += delegate
+            {
+                using (ProjectCenterForm form = new ProjectCenterForm(cfg.projects, cfg.windowBindings, rt, S, delegate
+                {
+                    SaveCfg();
+                    RefreshUnread();
+                }, workflowEngine, AppPaths.DataDir, CheckProjectDeletion))
+                {
+                    form.ShowDialog(this);
+                }
+            };
             popup.SelfCheckRequested += CoopSelfCheck;
             popup.OpenBusRequested += delegate
             {
@@ -5144,7 +6487,7 @@ namespace AgentHub
                 a.LaunchedByUs = true;   // 这次是点击工作台启动的，之后出现的窗口进程都算我们的
                 // 记下这次启动的进程；顺手清掉已经退出的旧 pid，避免 pid 复用误判
                 for (int i = a.Mine.Count - 1; i >= 0; i--) if (!AliveProc(a.Mine[i])) a.Mine.RemoveAt(i);
-                if (a.StartPid > 0 && !a.Mine.Contains(a.StartPid)) a.Mine.Add(a.StartPid);
+                if (a.StartPid > 0) RememberOwned(a.StartPid, a);
                 a.Note = "";
                 bar.Invalidate();
                 content.Invalidate();
@@ -5194,6 +6537,10 @@ namespace AgentHub
             string dir = NewProfileDir(nm);
             AgentCfg c = new AgentCfg();
             c.name = nm;
+            c.busId = a.Cfg.busId;
+            c.procName = a.Cfg.procName;
+            // 账号克隆仍属于同一客户端类型，共享原总线邮箱；自动投递允许独立配置
+            c.autoDeliver = a.Cfg.autoDeliver;
             c.exe = a.Cfg.exe;
             c.cls = a.Cfg.cls;
             c.titleLike = "";
@@ -5473,42 +6820,78 @@ namespace AgentHub
             return false;
         }
 
-        // 换档案前必须让客户端彻底退出，否则目录被占用
+        // 只收集当前账号标签的进程，不能按进程名把同客户端的其他账号窗口一起关掉
+        List<int> SwitchTrackedPids(AgentRuntime a)
+        {
+            List<int> pids = new List<int>();
+            Action<int> add = delegate(int pid)
+            {
+                if (pid > 0 && AliveProc(pid) && !pids.Contains(pid)) pids.Add(pid);
+            };
+            add(a.Pid);
+            add(a.StartPid);
+            for (int i = 0; i < a.Docks.Count; i++) add(PidOfWin(a.Docks[i].H));
+            for (int i = 0; i < a.Mine.Count; i++)
+                if (IsOwnedPid(a.Mine[i])) add(a.Mine[i]);
+            // 宿主重启后 a.Mine 为空；从持久化记录恢复当前标签的进程，不能按共享 busId 误收其他账号
+            for (int i = 0; i < cfg.ownedProcesses.Count; i++)
+            {
+                OwnedProcessCfg o = cfg.ownedProcesses[i];
+                if (o.ownerCfgId == a.Cfg.id && IsOwnedPid(o.pid)) add(o.pid);
+            }
+            return pids;
+        }
+
+        static bool AnyAlive(List<int> pids)
+        {
+            for (int i = 0; i < pids.Count; i++) if (AliveProc(pids[i])) return true;
+            return false;
+        }
+
+        // 非宿主拥有的进程可能还有其他项目窗口，只关闭当前标签接管的 HWND，不能按 PID 全关
+        void CloseLabelWindowsOfPid(AgentRuntime a, int pid)
+        {
+            List<IntPtr> windows = new List<IntPtr>();
+            if (a.Hwnd != IntPtr.Zero && PidOfWin(a.Hwnd) == pid) windows.Add(a.Hwnd);
+            for (int i = 0; i < a.Docks.Count; i++)
+            {
+                IntPtr h = a.Docks[i].H;
+                if (h != IntPtr.Zero && PidOfWin(h) == pid && !windows.Contains(h)) windows.Add(h);
+            }
+            for (int i = 0; i < windows.Count; i++)
+                if (N.IsWindow(windows[i])) N.PostMessage(windows[i], N.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        // 换档案前必须让当前标签的客户端退出，否则目录被占用；不影响同应用的其他账号/窗口
         bool QuitClientForSwitch(AgentRuntime a)
         {
-            string bn = ExeBase(a.Cfg);
-            if (bn.Length == 0) return true;
-            // 按进程名找它的所有可见窗口，不限制窗口类（记事本这类非 Chromium 也要能关）
-            N.EnumWindows(delegate(IntPtr h, IntPtr l)
+            List<int> pids = SwitchTrackedPids(a);
+            for (int i = 0; i < pids.Count; i++)
             {
-                int pid = PidOfWin(h);
-                if (pid <= 0) return true;
-                if (!N.IsWindowVisible(h)) return true;
-                if (!string.Equals(ProcNameOfPid(pid), bn, StringComparison.OrdinalIgnoreCase)) return true;
-                N.PostMessage(h, N.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                return true;
-            }, IntPtr.Zero);
+                int pid = pids[i];
+                if (IsOwnedPid(pid)) CloseWindowsOfPid(pid);
+                else CloseLabelWindowsOfPid(a, pid);
+            }
             DateTime t0 = DateTime.Now;
             while ((DateTime.Now - t0).TotalMilliseconds < 8000)
             {
-                if (!AnyAlive(bn)) return true;
+                if (!AnyAlive(pids)) return true;
                 System.Threading.Thread.Sleep(60);
             }
-            // 还赖着：只强制结束“宿主自己拉起来的”进程，用户手动开的不动
-            try
+            // 还赖着：只强制结束“宿主自己拉起来的”进程；用户手动打开的绑定窗口不 Kill
+            for (int i = 0; i < pids.Count; i++)
             {
-                Process[] ps = Process.GetProcessesByName(bn);
-                for (int i = 0; i < ps.Length; i++)
-                    if (a.Mine.Contains(ps[i].Id)) { try { ps[i].Kill(); } catch { } }
+                int pid = pids[i];
+                if (!a.Mine.Contains(pid) || !IsOwnedPid(pid)) continue;
+                try { Process.GetProcessById(pid).Kill(); } catch { }
             }
-            catch { }
             DateTime t1 = DateTime.Now;
             while ((DateTime.Now - t1).TotalMilliseconds < 4000)
             {
-                if (!AnyAlive(bn)) return true;
+                if (!AnyAlive(pids)) return true;
                 System.Threading.Thread.Sleep(60);
             }
-            return !AnyAlive(bn);
+            return !AnyAlive(pids);
         }
 
         static string ProcNameOfPid(int pid)
@@ -6400,8 +7783,28 @@ namespace AgentHub
         // ------------------------------------------------ 关闭
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            if (workflowEngine != null) workflowEngine.Stop();
+            CommandStepRunner.KillAllOwnProcesses();
             SaveCfg();
             List<int> killWait = new List<int>();
+
+            // 关闭依据是持久化的拥有记录，而不是当前标签是否还在；移除标签不会解除进程归属
+            for (int i = 0; i < cfg.ownedProcesses.Count; i++)
+            {
+                int pid = cfg.ownedProcesses[i].pid;
+                if (IsOwnedPid(pid) && !killWait.Contains(pid)) killWait.Add(pid);
+            }
+            for (int i = 0; i < rt.Count; i++)
+            {
+                AgentRuntime a = rt[i];
+                for (int m = 0; m < a.Mine.Count; m++)
+                {
+                    int pid = a.Mine[m];
+                    if (IsOwnedPid(pid) && !killWait.Contains(pid)) killWait.Add(pid);
+                }
+            }
+            ExpandOwnedDescendants(killWait);
+
             for (int i = 0; i < rt.Count; i++)
             {
                 AgentRuntime a = rt[i];
@@ -6410,28 +7813,31 @@ namespace AgentHub
                     DockWin d = a.Docks[k];
                     if (!N.IsWindow(d.H)) continue;
                     int pid = PidOfWin(d.H);
-                    bool mine = pid > 0 && a.Mine.Contains(pid);
+                    bool mine = pid > 0 && killWait.Contains(pid);
                     // 先恢复标题栏、断开 owner：确认框才有地方显示，也不会被宿主连带销毁
                     Unstyle(a, d);
                     if (!N.IsWindow(d.H)) continue;
-                    if (mine)
-                    {
-                        if (!killWait.Contains(pid)) killWait.Add(pid);
-                    }
-                    else if (!a.Detached)
-                    {
-                        N.ShowWindow(d.H, N.SW_SHOW);
-                    }
-                }
-                // 只要进程是本程序拉起来的，即使窗口没被接管 / 已藏到托盘，也要跟着宿主一起关
-                for (int m = 0; m < a.Mine.Count; m++)
-                {
-                    int pid = a.Mine[m];
-                    if (AliveProc(pid) && !killWait.Contains(pid)) killWait.Add(pid);
+                    if (!mine && !a.Detached) N.ShowWindow(d.H, N.SW_SHOW);
                 }
             }
+
             for (int i = 0; i < killWait.Count; i++) CloseWindowsOfPid(killWait[i]);
             List<int> left = killWait.Count > 0 ? WaitOrKill(killWait) : new List<int>();
+
+            // 已退出或 PID 已复用的记录清掉；仍无法关闭的保留，下次退出继续尝试
+            for (int i = cfg.ownedProcesses.Count - 1; i >= 0; i--)
+            {
+                OwnedProcessCfg o = cfg.ownedProcesses[i];
+                // 已退出才删除；启动时间可读且不匹配说明 PID 已复用。
+                // 仍存活但暂时读不到时间/路径时保留记录，不能因权限不足误删归属。
+                if (!AliveProc(o.pid)) { cfg.ownedProcesses.RemoveAt(i); continue; }
+                long nowTicks = ProcStartTicks(o.pid);
+                if (nowTicks > 0 && o.startedUtcTicks > 0 && nowTicks != o.startedUtcTicks)
+                    cfg.ownedProcesses.RemoveAt(i);
+            }
+            for (int i = 0; i < left.Count; i++) RememberOwned(left[i], null, false);
+            SaveCfg();
+
             if (left.Count > 0)
             {
                 List<string> names = new List<string>();
@@ -6463,31 +7869,204 @@ namespace AgentHub
             return (int)p;
         }
 
-        // 把“启动之后才出现”的进程记为本机拉起的（启动器派生进程也覆盖到）
-        static void MarkMine(AgentRuntime a, int pid)
+        static long ProcStartTicks(int pid)
         {
-            if (pid <= 0 || a.Mine.Contains(pid)) return;
-            if (a.StartAt == DateTime.MinValue) return;   // 没由本程序启动过，绝不认领
-            try
+            // PROCESS_QUERY_LIMITED_INFORMATION(0x1000) 可读取多数更高权限进程的创建时间
+            IntPtr h = N.OpenProcess(0x1000, false, pid);
+            if (h != IntPtr.Zero)
             {
-                DateTime t = Process.GetProcessById(pid).StartTime;
-                if (t.AddSeconds(2) >= a.StartAt) a.Mine.Add(pid);
+                try
+                {
+                    long created, exit, kernel, user;
+                    if (N.GetProcessTimes(h, out created, out exit, out kernel, out user) && created > 0)
+                        return DateTime.FromFileTimeUtc(created).Ticks;
+                }
+                catch { }
+                finally { N.CloseHandle(h); }
             }
-            catch { }
+            try { return Process.GetProcessById(pid).StartTime.ToUniversalTime().Ticks; }
+            catch { return 0; }
         }
 
-        // 点击工作台启动后，客户端可能把窗口交给已存在/派生出来的进程（单实例、启动器），
-        // 这类进程的启动时间早于 StartAt，时间判断认不到；只要本次是我们发起的启动，就一律认领。
-        static void ClaimWindowProc(AgentRuntime a, int pid)
+        static string NormalizeExe(string path)
         {
-            if (pid <= 0) return;
-            if (a.LaunchedByUs)
+            try { return string.IsNullOrEmpty(path) ? "" : Path.GetFullPath(path).TrimEnd('\\').ToLowerInvariant(); }
+            catch { return (path ?? "").ToLowerInvariant(); }
+        }
+
+        bool SameExe(string a, string b)
+        {
+            string x = NormalizeExe(a), y = NormalizeExe(b);
+            return x.Length > 0 && y.Length > 0 && x == y;
+        }
+
+        bool SameAppDirectory(string a, string b)
+        {
+            try
             {
-                if (!a.Mine.Contains(pid)) a.Mine.Add(pid);
-                a.LaunchedByUs = false;
+                string x = NormalizeExe(a), y = NormalizeExe(b);
+                if (x.Length == 0 || y.Length == 0) return false;
+                return string.Equals(Path.GetDirectoryName(x), Path.GetDirectoryName(y), StringComparison.Ordinal);
+            }
+            catch { return false; }
+        }
+
+        // 校验持久化记录是否仍指向原进程；exe 不一致时也不认领，降低 PID 复用风险
+        bool IsOwnedPid(int pid)
+        {
+            if (pid <= 0) return false;
+            long ticks = ProcStartTicks(pid);
+            if (ticks == 0) return false;
+            for (int i = 0; i < cfg.ownedProcesses.Count; i++)
+            {
+                OwnedProcessCfg o = cfg.ownedProcesses[i];
+                if (o.pid != pid || o.startedUtcTicks <= 0 || o.startedUtcTicks != ticks) continue;
+                if (!string.IsNullOrEmpty(o.exe))
+                {
+                    string nowExe = N.ExeOfPid(pid);
+                    if (!string.IsNullOrEmpty(nowExe) && !SameExe(o.exe, nowExe)) continue;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // 登记拥有凭据。PID 相同但启动时间不同说明 PID 已被系统复用，必须覆盖旧记录。
+        void RememberOwned(int pid, AgentRuntime a, bool persist = true)
+        {
+            if (pid <= 0 || pid == Process.GetCurrentProcess().Id) return;
+            long ticks = ProcStartTicks(pid);
+            if (ticks == 0) return;
+            string exe = N.ExeOfPid(pid);
+            string bid = a != null ? Bus.IdOfCfg(a.Cfg) : "";
+            string ownerCfgId = a != null && a.Cfg != null ? (a.Cfg.id ?? "") : "";
+            bool changed = false;
+            bool foundCurrent = false;
+            for (int i = cfg.ownedProcesses.Count - 1; i >= 0; i--)
+            {
+                OwnedProcessCfg o = cfg.ownedProcesses[i];
+                if (o.pid != pid) continue;
+                if (o.startedUtcTicks == ticks)
+                {
+                    foundCurrent = true;
+                    if (string.IsNullOrEmpty(o.exe) && exe.Length > 0) { o.exe = exe; changed = true; }
+                    if (string.IsNullOrEmpty(o.busId) && bid.Length > 0) { o.busId = bid; changed = true; }
+                    if (string.IsNullOrEmpty(o.ownerCfgId) && ownerCfgId.Length > 0)
+                    { o.ownerCfgId = ownerCfgId; changed = true; }
+                }
+                else { cfg.ownedProcesses.RemoveAt(i); changed = true; }
+            }
+            if (!foundCurrent)
+            {
+                cfg.ownedProcesses.Add(new OwnedProcessCfg
+                {
+                    pid = pid, startedUtcTicks = ticks, exe = exe, busId = bid, ownerCfgId = ownerCfgId
+                });
+                changed = true;
+            }
+            if (a != null && !a.Mine.Contains(pid)) a.Mine.Add(pid);
+            // 启动器/子进程出现后尽快落盘，宿主异常退出也还能在下次退出时找到记录
+            if (changed && persist) SaveCfg();
+        }
+
+        bool IsDescendantOfOwned(int pid, Dictionary<uint, uint> parents)
+        {
+            if (pid <= 0 || parents == null) return false;
+            HashSet<uint> owned = new HashSet<uint>();
+            // 父 PID 也必须匹配仍存活的拥有凭据，不能只看旧 PID 数字，否则 PID 复用会误判血缘
+            for (int i = 0; i < cfg.ownedProcesses.Count; i++)
+                if (IsOwnedPid(cfg.ownedProcesses[i].pid)) owned.Add((uint)cfg.ownedProcesses[i].pid);
+            uint cur = (uint)pid;
+            HashSet<uint> seen = new HashSet<uint>();
+            while (parents.ContainsKey(cur) && seen.Add(cur))
+            {
+                uint parent = parents[cur];
+                if (parent == 0) break;
+                if (owned.Contains(parent)) return true;
+                cur = parent;
+            }
+            return false;
+        }
+
+        bool IsSameAppAsOwner(int pid, AgentRuntime a)
+        {
+            string childExe = N.ExeOfPid(pid);
+            if (childExe.Length == 0) return false;
+            string baseExe = a.Cfg.exe;
+            if (string.IsNullOrEmpty(baseExe) && a.StartPid > 0) baseExe = N.ExeOfPid(a.StartPid);
+            if (string.IsNullOrEmpty(baseExe))
+            {
+                for (int i = 0; i < cfg.ownedProcesses.Count; i++)
+                {
+                    OwnedProcessCfg o = cfg.ownedProcesses[i];
+                    if (o.busId == Bus.IdOfCfg(a.Cfg) && !string.IsNullOrEmpty(o.exe))
+                    { baseExe = o.exe; break; }
+                }
+            }
+            // 只补杀同应用目录的子孙进程，避免把 Agent 在工作区里启动的 node/python 一并结束
+            return SameAppDirectory(childExe, baseExe);
+        }
+
+        // 认领“本次启动之后出现”的进程，或已拥有启动器在同目录派生的子进程
+        void MarkMine(AgentRuntime a, int pid)
+        {
+            if (pid <= 0 || a.Mine.Contains(pid)) return;
+            if (IsOwnedPid(pid))
+            {
+                a.Mine.Add(pid);
                 return;
             }
+            DateTime start = DateTime.MinValue;
+            try { start = Process.GetProcessById(pid).StartTime; }
+            catch { }
+            // 只认启动后两分钟内出现的进程；更晚手动打开的同应用实例不能仅凭“晚于 StartAt”被收养
+            bool startsAfterLaunch = a.StartAt != DateTime.MinValue && start != DateTime.MinValue
+                && start.AddSeconds(2) >= a.StartAt && start <= a.StartAt.AddMinutes(2);
+            if (startsAfterLaunch || (IsDescendantOfOwned(pid, N.ParentPids()) && IsSameAppAsOwner(pid, a)))
+                RememberOwned(pid, a);
+        }
+
+        // 单实例客户端可能把启动请求转交给已有进程。启动早于本次操作、又不是我们子孙进程的，不认领。
+        void ClaimWindowProc(AgentRuntime a, int pid)
+        {
+            if (pid <= 0) return;
             MarkMine(a, pid);
+            a.LaunchedByUs = false;
+        }
+
+        // 依据当前父进程快照，把同应用目录的子孙进程加入关闭集合
+        void ExpandOwnedDescendants(List<int> pids)
+        {
+            Dictionary<uint, uint> parents = N.ParentPids();
+            if (parents.Count == 0) return;
+            for (int pass = 0; pass < 8; pass++)
+            {
+                bool changed = false;
+                List<int> roots = new List<int>(pids);
+                foreach (KeyValuePair<uint, uint> kv in parents)
+                {
+                    int child = (int)kv.Key;
+                    if (child == Process.GetCurrentProcess().Id || pids.Contains(child)) continue;
+                    if (!roots.Contains((int)kv.Value)) continue;
+                    string exe = N.ExeOfPid(child);
+                    bool sameApp = false;
+                    for (int i = 0; i < cfg.agents.Count && !sameApp; i++)
+                    {
+                        AgentRuntime a = rt.Find(x => x.Cfg == cfg.agents[i]);
+                        if (a != null && IsSameAppAsOwner(child, a)) sameApp = true;
+                    }
+                    // 找不到对应运行时，但其 exe 与任一拥有进程同目录，也属于应用自身进程
+                    if (!sameApp)
+                    {
+                        for (int i = 0; i < cfg.ownedProcesses.Count; i++)
+                            if (SameAppDirectory(exe, cfg.ownedProcesses[i].exe)) { sameApp = true; break; }
+                    }
+                    if (!sameApp) continue;
+                    pids.Add(child);
+                    changed = true;
+                }
+                if (!changed) break;
+            }
         }
 
         // 给某个进程的所有顶层窗口发关闭消息（不依赖窗口有没有被接管）
@@ -6515,9 +8094,16 @@ namespace AgentHub
         }
 
         // 等它们自己退出；超过时限还没退的直接结束进程（由宿主拉起的客户端应当随宿主一起关闭）
-        static List<int> WaitOrKill(List<int> pids)
+        List<int> WaitOrKill(List<int> pids)
         {
             List<int> left = new List<int>();
+            // 记录本轮最初确认过的启动时间；等待期间 PID 若被复用，就不再发 Kill
+            Dictionary<int, long> verifiedStart = new Dictionary<int, long>();
+            for (int i = 0; i < pids.Count; i++)
+            {
+                long ticks = ProcStartTicks(pids[i]);
+                if (ticks > 0) verifiedStart[pids[i]] = ticks;
+            }
             DateTime t0 = DateTime.Now;
             while ((DateTime.Now - t0).TotalMilliseconds < 2500)
             {
@@ -6528,8 +8114,11 @@ namespace AgentHub
             }
             for (int i = 0; i < pids.Count; i++)
             {
-                if (!AliveProc(pids[i])) continue;
-                try { Process.GetProcessById(pids[i]).Kill(); } catch { }
+                int pid = pids[i];
+                if (!AliveProc(pid) || !verifiedStart.ContainsKey(pid)) continue;
+                // 二次核对启动时间；PID 已被复用时保留新进程，绝不能按数字直接结束
+                if (ProcStartTicks(pid) != verifiedStart[pid]) continue;
+                try { Process.GetProcessById(pid).Kill(); } catch { }
             }
             DateTime t1 = DateTime.Now;
             while ((DateTime.Now - t1).TotalMilliseconds < 1500)
@@ -6611,7 +8200,22 @@ namespace AgentHub
             Application.SetCompatibleTextRenderingDefault(false);
             try
             {
-                Application.Run(new MainForm());
+                MainForm form = new MainForm();
+                string closeAfter = Environment.GetEnvironmentVariable("AGENTHUB_SELF_TEST_CLOSE_MS");
+                int closeMs;
+                if (int.TryParse(closeAfter, out closeMs) && closeMs > 0)
+                {
+                    System.Windows.Forms.Timer selfTestTimer = new System.Windows.Forms.Timer();
+                    selfTestTimer.Interval = Math.Max(500, closeMs);
+                    selfTestTimer.Tick += delegate
+                    {
+                        selfTestTimer.Stop();
+                        selfTestTimer.Dispose();
+                        try { form.Close(); } catch { }
+                    };
+                    selfTestTimer.Start();
+                }
+                Application.Run(form);
             }
             catch (Exception ex)
             {

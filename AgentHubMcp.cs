@@ -7,9 +7,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
+using AgentHub.Core;
 
 namespace AgentHubMcp
 {
@@ -25,7 +27,73 @@ namespace AgentHubMcp
         public List<string> files = new List<string>();
         public string created;
         public string state;
+        // 项目与工作流关联。旧消息这些字段为空，不能据此推断项目。
+        public string project_id;
+        public string workspace;
+        public string workflow_id;
+        public string run_id;
+        public string step_id;
+        public string correlation_id;
+        // 宿主维护的投递证据，与 Agent 任务状态 state 分开。
+        public string delivery_state;
+        public string delivery_error;
+        public string delivered_at;
+        public string task_updated_at;
+        public int delivery_attempts;
         public string FilePath;
+
+        public BusMsg()
+        {
+            id = ""; from = ""; to = ""; type = ""; subject = ""; body = "";
+            reply_to = ""; created = ""; state = "new"; FilePath = "";
+            project_id = ""; workspace = ""; workflow_id = ""; run_id = "";
+            step_id = ""; correlation_id = ""; delivery_state = "pending";
+            delivery_error = ""; delivered_at = ""; task_updated_at = "";
+        }
+    }
+
+    static class AppPaths
+    {
+        public static string ExeDir
+        {
+            get { return Path.GetDirectoryName(Path.GetFullPath(Environment.GetCommandLineArgs()[0])); }
+        }
+
+        public static bool CanWrite(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+                string probe = Path.Combine(dir, ".agenthub-write-" + Guid.NewGuid().ToString("N"));
+                File.WriteAllText(probe, "1", new UTF8Encoding(false));
+                File.Delete(probe);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static string DataDir
+        {
+            get
+            {
+                string dir = ExeDir;
+                if (CanWrite(dir)) return dir;
+                string local = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentHub");
+                Directory.CreateDirectory(local);
+                return local;
+            }
+        }
+
+        public static string BusRoot
+        {
+            get
+            {
+                string explicitRoot = Environment.GetEnvironmentVariable("AGENTHUB_BUS");
+                if (!string.IsNullOrEmpty(explicitRoot)) return Path.GetFullPath(explicitRoot);
+                return Path.Combine(DataDir, "bus");
+            }
+        }
     }
 
     static class Bus
@@ -33,9 +101,9 @@ namespace AgentHubMcp
         public static string Root = "";
         public static JavaScriptSerializer JS = new JavaScriptSerializer();
 
-        public static void Init(string hubDir)
+        public static void Init()
         {
-            Root = Path.Combine(hubDir, "bus");
+            Root = AppPaths.BusRoot;
             Directory.CreateDirectory(Root);
             Directory.CreateDirectory(Path.Combine(Root, "inbox"));
             Directory.CreateDirectory(Path.Combine(Root, "archive"));
@@ -45,21 +113,77 @@ namespace AgentHubMcp
 
         public static string Inbox(string agent)
         {
-            return Path.Combine(Path.Combine(Root, "inbox"), agent);
+            string safe = IdOf(agent);
+            if (safe.Length == 0 || safe == "." || safe == "..")
+                throw new ArgumentException("无效的 agent id：" + (agent ?? ""));
+            return Path.Combine(Path.Combine(Root, "inbox"), safe);
         }
 
-        // id 在任一收件箱或归档里出现过就算用过（id 跨目录全局唯一）
+        public static bool ValidType(string type)
+        {
+            return type == "task" || type == "result" || type == "question" || type == "note";
+        }
+
+        public static bool ValidTaskState(string state)
+        {
+            return state == "new" || state == "read" || state == "working" ||
+                state == "input_required" || state == "done" || state == "failed";
+        }
+
+        // 项目目录是宿主配置的只读投影；文件不存在表示用户尚未启用项目隔离。
+        public static List<ProjectCfg> ReadProjects()
+        {
+            try
+            {
+                string path = Path.Combine(Root, "projects.json");
+                if (!File.Exists(path)) return new List<ProjectCfg>();
+                ProjectCatalog catalog = JS.Deserialize<ProjectCatalog>(ReadAllShared(path));
+                return catalog != null && catalog.projects != null ? catalog.projects : new List<ProjectCfg>();
+            }
+            catch { return new List<ProjectCfg>(); }
+        }
+
+        static Mutex Gate()
+        {
+            return new Mutex(false, @"Local\AgentHub.Bus.v1");
+        }
+
+        public static void AtomicWriteText(string path, string text, bool overwrite = true)
+        {
+            string dir = Path.GetDirectoryName(path);
+            Directory.CreateDirectory(dir);
+            if (!overwrite && File.Exists(path)) throw new IOException("目标文件已存在：" + path);
+            string tmp = Path.Combine(dir, ".tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(text);
+                    sw.Flush();
+                    fs.Flush(true);
+                }
+                if (overwrite && File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
+
+        // id 在任一收件箱或归档（含 YYYY-MM 子目录）里出现过就算用过
         public static bool IdUsedAnywhere(string id)
         {
             try
             {
                 string f = id + ".json";
                 string inbox = Path.Combine(Root, "inbox");
-                if (Directory.Exists(inbox))
-                    foreach (string d in Directory.GetDirectories(inbox))
-                        if (File.Exists(Path.Combine(d, f))) return true;
+                if (Directory.Exists(inbox) && Directory.GetFiles(inbox, f, SearchOption.AllDirectories).Length > 0)
+                    return true;
                 string arch = Path.Combine(Root, "archive");
-                if (Directory.Exists(arch) && File.Exists(Path.Combine(arch, f))) return true;
+                if (Directory.Exists(arch) && Directory.GetFiles(arch, f, SearchOption.AllDirectories).Length > 0)
+                    return true;
             }
             catch { }
             return false;
@@ -68,11 +192,11 @@ namespace AgentHubMcp
         public static string IdOf(string name)
         {
             if (name == null || name.Length == 0) return "";
-            string n = name.ToLower();
+            string n = name.ToLowerInvariant();
             if (n.IndexOf("doubao") >= 0 || n.IndexOf("豆包") >= 0) return "doubao";
             if (n.IndexOf("trae") >= 0) return "trae";
-            if (n.IndexOf("workbuddy") >= 0) return "workbuddy";
-            string s = Regex.Replace(name, "[^0-9A-Za-z]+", "").ToLower();
+            if (n.IndexOf("workbuddy") >= 0 || n.IndexOf("work buddy") >= 0) return "workbuddy";
+            string s = Regex.Replace(name, "[^0-9A-Za-z._-]+", "").ToLowerInvariant();
             return s.Length > 0 ? s : "agent";
         }
 
@@ -122,7 +246,18 @@ namespace AgentHubMcp
             }
             sb.Append("],\n");
             sb.Append("  \"created\": ").Append(J(m.created)).Append(",\n");
-            sb.Append("  \"state\": ").Append(J(m.state)).Append("\n");
+            sb.Append("  \"state\": ").Append(J(m.state)).Append(",\n");
+            sb.Append("  \"project_id\": ").Append(J(m.project_id)).Append(",\n");
+            sb.Append("  \"workspace\": ").Append(J(m.workspace)).Append(",\n");
+            sb.Append("  \"workflow_id\": ").Append(J(m.workflow_id)).Append(",\n");
+            sb.Append("  \"run_id\": ").Append(J(m.run_id)).Append(",\n");
+            sb.Append("  \"step_id\": ").Append(J(m.step_id)).Append(",\n");
+            sb.Append("  \"correlation_id\": ").Append(J(m.correlation_id)).Append(",\n");
+            sb.Append("  \"delivery_state\": ").Append(J(m.delivery_state)).Append(",\n");
+            sb.Append("  \"delivery_error\": ").Append(J(m.delivery_error)).Append(",\n");
+            sb.Append("  \"delivered_at\": ").Append(J(m.delivered_at)).Append(",\n");
+            sb.Append("  \"task_updated_at\": ").Append(J(m.task_updated_at)).Append(",\n");
+            sb.Append("  \"delivery_attempts\": ").Append(m.delivery_attempts.ToString()).Append("\n");
             sb.Append("}\n");
             return sb.ToString();
         }
@@ -134,11 +269,19 @@ namespace AgentHubMcp
             return "";
         }
 
+        public static string ReadAllShared(string path)
+        {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
         public static BusMsg Load(string path)
         {
             try
             {
-                string txt = File.ReadAllText(path, Encoding.UTF8);
+                string txt = ReadAllShared(path);
                 Dictionary<string, object> d = JS.DeserializeObject(txt) as Dictionary<string, object>;
                 if (d == null) return null;
                 BusMsg m = new BusMsg();
@@ -152,6 +295,18 @@ namespace AgentHubMcp
                 m.created = G(d, "created");
                 m.state = G(d, "state");
                 if (m.state.Length == 0) m.state = "new";
+                m.project_id = G(d, "project_id");
+                m.workspace = G(d, "workspace");
+                m.workflow_id = G(d, "workflow_id");
+                m.run_id = G(d, "run_id");
+                m.step_id = G(d, "step_id");
+                m.correlation_id = G(d, "correlation_id");
+                m.delivery_state = G(d, "delivery_state");
+                m.delivery_error = G(d, "delivery_error");
+                m.delivered_at = G(d, "delivered_at");
+                m.task_updated_at = G(d, "task_updated_at");
+                int attempts;
+                if (int.TryParse(G(d, "delivery_attempts"), out attempts)) m.delivery_attempts = attempts;
                 object fl;
                 if (d.TryGetValue("files", out fl) && fl is object[])
                 {
@@ -167,40 +322,159 @@ namespace AgentHubMcp
         public static BusMsg Send(string from, string to, string type, string subject, string body,
             List<string> files, string replyTo, out string err)
         {
+            return Send(from, to, type, subject, body, files, replyTo, null, false, out err);
+        }
+
+        // context 仅允许宿主工作流显式传入；普通 MCP/CLI 传 null，不能自行设置 run/step。
+        public static BusMsg Send(string from, string to, string type, string subject, string body,
+            List<string> files, string replyTo, MessageContext context, bool trustedWorkflow, out string err)
+        {
             err = "";
             if (from == null || from.Length == 0) { err = "缺少 from：请在这个 MCP 的配置里设置环境变量 AGENTHUB_AGENT（doubao|trae|workbuddy）"; return null; }
-            if (to == null || to.Length == 0) { err = "缺少 to"; return null; }
+            from = IdOf(from);
+            if (from == "." || from == "..") { err = "无效的 from"; return null; }
+            to = IdOf(to);
+            if (to.Length == 0 || to == "." || to == "..") { err = "缺少有效的 to"; return null; }
             if (from == to) { err = "不能发给自己（from=" + from + "）"; return null; }
+            string msgType = type != null && type.Length > 0 ? type : "task";
+            if (!ValidType(msgType)) { err = "type 只能是 task / result / question / note"; return null; }
+            bool got = false;
+            Mutex gate = Gate();
             try
             {
+                got = gate.WaitOne(5000);
+                if (!got) { err = "消息总线正忙，请稍后重试"; return null; }
                 BusMsg m = new BusMsg();
                 m.from = from;
                 m.to = to;
-                m.type = type != null && type.Length > 0 ? type : "task";
+                m.type = msgType;
                 m.subject = subject != null ? subject : "";
                 m.body = body != null ? body : "";
                 m.reply_to = replyTo != null ? replyTo : "";
                 m.created = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
                 m.state = "new";
+                m.delivery_state = "pending";
+                m.task_updated_at = m.created;
+
+                List<ProjectCfg> projects = ReadProjects();
+                MessageContext inherited = null;
+                if (m.reply_to.Length > 0)
+                {
+                    BusMsg original = FindMessageById(m.reply_to);
+                    if (original == null) { err = "reply_to 原消息不存在：" + m.reply_to; return null; }
+                    inherited = new MessageContext();
+                    inherited.projectId = original.project_id;
+                    inherited.workspace = original.workspace;
+                    inherited.workflowId = original.workflow_id;
+                    inherited.runId = original.run_id;
+                    inherited.stepId = original.step_id;
+                    inherited.correlationId = original.correlation_id;
+                }
+
+                string requestedProject = context != null ? (context.projectId ?? "") : "";
+                if (requestedProject.Length == 0 && inherited != null)
+                    requestedProject = inherited.projectId ?? "";
+                if (requestedProject.Length == 0)
+                {
+                    // CLI 子进程的当前目录只是线索；同时命中嵌套项目时取最深目录。
+                    try
+                    {
+                        ProjectCfg guessed = ProjectManager.FindProjectByDirectory(projects, Environment.CurrentDirectory);
+                        if (guessed != null) requestedProject = guessed.id;
+                    }
+                    catch { }
+                }
+
+                ProjectCfg project = ProjectManager.FindProject(projects, requestedProject);
+                if (requestedProject.Length > 0)
+                {
+                    if (project == null) { err = "project_id 不在项目注册表中：" + requestedProject; return null; }
+                    m.project_id = project.id;
+                    m.workspace = project.rootPath;
+                }
+                else if (inherited != null && inherited.workspace.Length > 0)
+                {
+                    // 原项目已从目录删除时，回复仍保留快照，但路由会因 project_id 为空而阻断。
+                    m.workspace = inherited.workspace;
+                }
+
+                if (inherited != null)
+                {
+                    if (m.project_id.Length > 0 && inherited.projectId.Length > 0 && m.project_id != inherited.projectId)
+                    {
+                        err = "reply_to 属于另一个项目，不能把回复改发到当前 project_id";
+                        return null;
+                    }
+                    m.workflow_id = inherited.workflowId ?? "";
+                    m.run_id = inherited.runId ?? "";
+                    m.step_id = inherited.stepId ?? "";
+                    m.correlation_id = inherited.correlationId ?? "";
+                }
+
+                if (trustedWorkflow && context != null)
+                {
+                    // 宿主新建流程步骤时没有 reply_to，以下字段才允许由可信引擎直接指定。
+                    if (m.workflow_id.Length == 0) m.workflow_id = context.workflowId ?? "";
+                    if (m.run_id.Length == 0) m.run_id = context.runId ?? "";
+                    if (m.step_id.Length == 0) m.step_id = context.stepId ?? "";
+                    if (m.correlation_id.Length == 0)
+                        m.correlation_id = context.correlationId.Length > 0 ? context.correlationId : m.run_id + ":" + m.step_id;
+                }
+                if (m.correlation_id.Length == 0 && m.run_id.Length > 0 && m.step_id.Length > 0)
+                    m.correlation_id = m.run_id + ":" + m.step_id;
                 if (files != null) m.files.AddRange(files);
 
-                Directory.CreateDirectory(Inbox(to));
-                // 带毫秒：同一秒给不同 agent 发消息也不会撞 id（id 跨目录当成全局唯一）
+                string dir = Inbox(to);
+                Directory.CreateDirectory(dir);
+                // 锁内查重 + 原子发布，避免并发发送产生同一 ID 或半截 JSON
                 string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmssfff");
-                string id = stamp + "-0001";
-                int k = 1;
-                while (IdUsedAnywhere(id) && k < 200)
+                for (int k = 1; k <= 200; k++)
                 {
-                    k++;
-                    id = stamp + "-" + k.ToString("0000");
+                    string id = stamp + "-" + k.ToString("0000");
+                    if (IdUsedAnywhere(id)) continue;
+                    m.id = id;
+                    string path = Path.Combine(dir, id + ".json");
+                    try
+                    {
+                        AtomicWriteText(path, Render(m), false);
+                        m.FilePath = path;
+                        return m;
+                    }
+                    catch (IOException) { /* 同名文件已被其他发送者发布，尝试下一个序号 */ }
                 }
-                m.id = id;
-                string path = Path.Combine(Inbox(to), id + ".json");
-                File.WriteAllText(path, Render(m), new UTF8Encoding(false));
-                m.FilePath = path;
-                return m;
+                err = "无法分配消息 ID，请稍后重试";
+                return null;
             }
             catch (Exception ex) { err = ex.Message; return null; }
+            finally
+            {
+                if (got) { try { gate.ReleaseMutex(); } catch { } }
+                gate.Dispose();
+            }
+        }
+
+        // 回复可能来自另一个 Agent 的收件箱，也可能已归档，因此按消息 ID 全局查找。
+        public static BusMsg FindMessageById(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return null;
+            try
+            {
+                string fileName = id + ".json";
+                string inbox = Path.Combine(Root, "inbox");
+                if (Directory.Exists(inbox))
+                {
+                    string[] files = Directory.GetFiles(inbox, fileName, SearchOption.AllDirectories);
+                    if (files.Length > 0) return Load(files[0]);
+                }
+                string archive = Path.Combine(Root, "archive");
+                if (Directory.Exists(archive))
+                {
+                    string[] files = Directory.GetFiles(archive, fileName, SearchOption.AllDirectories);
+                    if (files.Length > 0) return Load(files[0]);
+                }
+            }
+            catch { }
+            return null;
         }
 
         public static List<BusMsg> Read(string agent, bool unreadOnly)
@@ -229,13 +503,37 @@ namespace AgentHubMcp
         public static bool Mark(BusMsg m, string state)
         {
             if (m == null || m.FilePath == null || m.FilePath.Length == 0) return false;
+            bool got = false;
+            Mutex gate = Gate();
             try
             {
+                got = gate.WaitOne(5000);
+                if (!got) return false;
+                BusMsg current = Load(m.FilePath);
+                if (current == null) return false;
+                if (current.state == "done" && state == "read")
+                {
+                    m.state = "done";
+                    return true;
+                }
+                current.state = state;
+                current.task_updated_at = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
+                AtomicWriteText(m.FilePath, Render(current));
                 m.state = state;
-                File.WriteAllText(m.FilePath, Render(m), new UTF8Encoding(false));
+                m.task_updated_at = current.task_updated_at;
+                // 明确同步内存中的投递证据，避免调用方误用扫描前的旧值。
+                m.delivery_state = current.delivery_state;
+                m.delivery_error = current.delivery_error;
+                m.delivered_at = current.delivered_at;
+                m.delivery_attempts = current.delivery_attempts;
                 return true;
             }
             catch { return false; }
+            finally
+            {
+                if (got) { try { gate.ReleaseMutex(); } catch { } }
+                gate.Dispose();
+            }
         }
     }
 
@@ -298,9 +596,14 @@ namespace AgentHubMcp
                 return;
             }
 
-            string busDir = Environment.GetEnvironmentVariable("AGENTHUB_BUS");
-            string root = (busDir != null && busDir.Length > 0) ? busDir : Path.GetDirectoryName(Path.GetFullPath(Environment.GetCommandLineArgs()[0]));
-            Bus.Init(root);
+            // 初始化失败必须明确退出，不能悄悄在当前工作目录创建另一套 inbox
+            try { Bus.Init(); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[agenthub-mcp] 消息总线目录不可用：" + ex.Message);
+                Environment.ExitCode = 4;
+                return;
+            }
             Self = Bus.IdOf(Environment.GetEnvironmentVariable("AGENTHUB_AGENT"));
 
             // 先判断是不是命令行模式（cli 模式下不往 stderr 打启动日志，免得混进 skill 的输出）
@@ -395,9 +698,9 @@ namespace AgentHubMcp
                                   读收件箱；默认只读未读，--all 读全部
   send   --to X --body 正文 [--type task|result|question|note]
          [--subject 主题] [--files A;B] [--from X] [--reply-to ID]
-                                  给某个 agent 发一条消息
-  mark   --id ID --state read|done [--agent X]
-                                  标记消息状态
+         [--project-id ID]        给某个 agent 发一条消息
+  mark   --id ID --state read|working|input_required|done|failed|new [--agent X]
+                                  标记任务状态（不改写宿主投递证据）
 
 身份（from / agent）：--from 或环境变量 AGENTHUB_AGENT（doubao / trae / workbuddy）
 示例：
@@ -434,9 +737,15 @@ namespace AgentHubMcp
                 if (s.Length > 0) a["subject"] = s;
                 string rt = Opt(o, "reply-to");
                 if (rt.Length > 0) a["reply_to"] = rt;
+                string pid = Opt(o, "project-id");
+                if (pid.Length > 0) a["project_id"] = pid;
                 if (self.Length > 0) a["from"] = self;
                 string fs = Opt(o, "files");
-                if (fs.Length > 0) a["files"] = fs.Split(new char[] { ';' });
+                if (fs.Length > 0)
+                {
+                    // 保留空项给 DoSend 校验为非法绝对路径，不能悄悄删掉用户填写的文件
+                    a["files"] = new List<object>(fs.Split(';'));
+                }
                 Console.WriteLine(DoSend(a));
                 return;
             }
@@ -454,7 +763,12 @@ namespace AgentHubMcp
         static string S(Dictionary<string, object> d, string k)
         {
             object v;
-            if (d != null && d.TryGetValue(k, out v) && v != null) return v as string ?? v.ToString();
+            if (d != null && d.TryGetValue(k, out v) && v != null)
+            {
+                // JavaScriptSerializer 会把 JSON 布尔/整数还原成 bool/int，不能只依赖 as string
+                if (v is bool) return (bool)v ? "true" : "false";
+                return v as string ?? Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture);
+            }
             return "";
         }
 
@@ -518,7 +832,7 @@ namespace AgentHubMcp
                 res["protocolVersion"] = pv;
                 res["capabilities"] = caps;
                 res["serverInfo"] = info;
-                res["instructions"] = "本地消息总线：用 agents_list 看有哪些 agent，msg_send 发任务/结论，msg_inbox 读自己的收件，msg_mark 标记已读/完成。消息只在本机 AgentHubMcp.exe 同级的 bus 目录里流转，不联网。";
+                res["instructions"] = "本地消息总线：用 agents_list 看有哪些 agent，msg_send 发任务/结论，msg_inbox 读自己的收件，msg_mark 标记已读/完成。消息只在本机统一数据目录的 bus 中流转（默认 exe 同级；目录不可写时回退到 %LOCALAPPDATA%\\AgentHub\\bus），不联网。";
                 Reply(id, res);
                 return;
             }
@@ -531,28 +845,34 @@ namespace AgentHubMcp
                 tools.Add(Tool("agents_list",
                     "列出总线上的 agent、各自能力与未读数。发消息前先看这里确认 to 的 id。",
                     new string[] { }));
-                List<string> sendProps = new List<string> { "to", "type", "subject", "body", "reply_to", "files", "from" };
+                List<string> sendProps = new List<string> { "to", "type", "subject", "body", "reply_to", "files", "from", "project_id" };
+                Dictionary<string, object> sendSchema = PropMap(
+                    "to", "目标 agent 的 id：doubao | trae | workbuddy",
+                    "type", "消息类型：task | result | question | note，默认 task",
+                    "subject", "一句话主题，收件人先看这个",
+                    "body", "正文，纯文本，可带 markdown",
+                    "reply_to", "回复某条消息时填对方消息的 id；自动继承项目和工作流关联",
+                    "from", "发送者 id（一般不用填，服务端用 AGENTHUB_AGENT）",
+                    "project_id", "目标项目 id；可从 agents_list 的项目列表或原消息获取。不传时尝试 reply_to 继承或当前目录匹配");
+                Dictionary<string, object> filesProp = Prop("array", "绝对路径字符串数组（可选）");
+                filesProp["items"] = Prop("string", "文件或目录的绝对路径");
+                sendSchema["files"] = filesProp;
                 tools.Add(Tool("msg_send",
                     "把一条消息写进目标 agent 的收件箱（task=派活，result=交结果，question=要澄清，note=纯通知）。文件只传绝对路径，不放二进制内容。",
-                    new string[] { "to", "body" }, sendProps, PropMap(
-                        "to", "目标 agent 的 id：doubao | trae | workbuddy",
-                        "type", "消息类型：task | result | question | note，默认 task",
-                        "subject", "一句话主题，收件人先看这个",
-                        "body", "正文，纯文本，可带 markdown",
-                        "reply_to", "回复某条消息时填对方消息的 id",
-                        "files", "绝对路径数组（可选）",
-                        "from", "发送者 id（一般不用填，服务端用 AGENTHUB_AGENT）")));
+                    new string[] { "to", "body" }, sendProps, sendSchema));
+
+                Dictionary<string, object> inboxSchema = PropMap(
+                    "agent", "要读谁的收件箱，默认就是本服务端身份（AGENTHUB_AGENT）");
+                inboxSchema["unread_only"] = Prop("boolean", "是否只读未读，默认 true");
+                inboxSchema["limit"] = Prop("integer", "最多返回几条（默认 10，最多 50）");
                 tools.Add(Tool("msg_inbox",
-                    "读自己的收件箱（默认只读未读的）。返回每条消息的 id / 发送者 / 类型 / 状态 / 主题 / 正文。",
-                    new string[] { }, new List<string> { "agent", "unread_only", "limit" }, PropMap(
-                        "agent", "要读谁的收件箱，默认就是本服务端身份（AGENTHUB_AGENT）",
-                        "unread_only", "true/false，默认 true",
-                        "limit", "最多返回几条（默认 10，最多 50）")));
+                    "读收件箱（默认只读未读的）。返回每条消息的 id / 发送者 / 类型 / 状态 / 主题 / 正文。本机可信环境允许用 agent 指定邮箱。",
+                    new string[] { }, new List<string> { "agent", "unread_only", "limit" }, inboxSchema));
                 tools.Add(Tool("msg_mark",
-                    "把一条消息标记成 read（看过）或 done（处理完）。只能在读完之后改自己收到的消息。",
+                    "更新任务状态：read（看过）、working（处理中）、input_required（需要补充信息）、done（完成）、failed（失败）或 new（重新待处理）。这不会修改宿主的投递证据；done 不会被普通 read 回退。",
                     new string[] { "id", "state" }, new List<string> { "id", "state", "agent" }, PropMap(
                         "id", "消息 id，例如 20261128-234820-0001",
-                        "state", "read 或 done",
+                        "state", "read / working / input_required / done / failed / new",
                         "agent", "消息在谁的收件箱里，默认本服务端身份")));
 
                 Dictionary<string, object> res = new Dictionary<string, object>();
@@ -605,15 +925,20 @@ namespace AgentHubMcp
             return Tool(name, desc, required, new List<string>(), null);
         }
 
+        static Dictionary<string, object> Prop(string type, string description)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["type"] = type;
+            d["description"] = description;
+            return d;
+        }
+
         static Dictionary<string, object> PropMap(params string[] kv)
         {
             Dictionary<string, object> m = new Dictionary<string, object>();
             for (int i = 0; i + 1 < kv.Length; i += 2)
             {
-                Dictionary<string, object> d = new Dictionary<string, object>();
-                d["type"] = "string";
-                d["description"] = kv[i + 1];
-                m[kv[i]] = d;
+                m[kv[i]] = Prop("string", kv[i + 1]);
             }
             return m;
         }
@@ -697,6 +1022,16 @@ namespace AgentHubMcp
                         "  能力=" + DescribeSupports(g));
                 }
             }
+            List<ProjectCfg> projects = Bus.ReadProjects();
+            if (projects.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine();
+                sb.AppendLine("已注册项目（跨项目发送时必须带 project_id）：");
+                for (int i = 0; i < projects.Count; i++)
+                    sb.AppendLine("- " + projects[i].id + " | " + projects[i].name + " | " + projects[i].rootPath);
+            }
+            sb.AppendLine();
             sb.Append("（你自己是 " + (Self.Length > 0 ? Self : "未设置 AGENTHUB_AGENT") + "；发消息时 to 必须用上面这些 id）");
             return sb.ToString();
         }
@@ -728,12 +1063,31 @@ namespace AgentHubMcp
             string subject = S(a, "subject");
             string body = S(a, "body");
             string replyTo = S(a, "reply_to");
+            string projectId = S(a, "project_id");
             List<string> files = new List<string>();
             object fv;
-            if (a.TryGetValue("files", out fv) && fv is object[])
+            if (a.TryGetValue("files", out fv) && fv != null)
             {
-                object[] arr = (object[])fv;
-                for (int i = 0; i < arr.Length; i++) if (arr[i] != null) files.Add(arr[i].ToString());
+                // 标准 MCP 传数组；部分客户端/旧 CLI 传单个或分号分隔字符串，也不能静默忽略
+                IEnumerable<object> values = fv as IEnumerable<object>;
+                if (fv is string)
+                {
+                    string text = (string)fv;
+                    values = text.Split(';');
+                }
+                else if (values == null)
+                {
+                    System.Collections.IEnumerable raw = fv as System.Collections.IEnumerable;
+                    if (raw != null)
+                    {
+                        List<object> normalized = new List<object>();
+                        foreach (object item in raw) normalized.Add(item);
+                        values = normalized;
+                    }
+                    else values = new object[] { fv };
+                }
+                foreach (object item in values)
+                    if (item != null) files.Add(item.ToString());
             }
             for (int i = 0; i < files.Count; i++)
             {
@@ -744,10 +1098,14 @@ namespace AgentHubMcp
                 return "body 不能为空";
 
             string err;
-            BusMsg m = Bus.Send(from, to, type, subject, body, files, replyTo, out err);
+            MessageContext context = new MessageContext();
+            context.projectId = projectId;
+            BusMsg m = Bus.Send(from, to, type, subject, body, files, replyTo, context, false, out err);
             if (m == null) return "发送失败：" + err;
             return "已发送\nid: " + m.id + "\nfrom: " + m.from + " → to: " + m.to +
-                "\ntype: " + m.type + "\nsubject: " + (m.subject.Length > 0 ? m.subject : "(无)") +
+                "\ntype: " + m.type + "\nproject_id: " + (m.project_id.Length > 0 ? m.project_id : "(未分配，自动投递将等待确认)") +
+                "\nworkflow: " + (m.workflow_id.Length > 0 ? m.workflow_id + " / " + m.run_id + " / " + m.step_id : "(无)") +
+                "\nsubject: " + (m.subject.Length > 0 ? m.subject : "(无)") +
                 "\n文件: " + (files.Count > 0 ? string.Join("; ", files.ToArray()) : "(无)") +
                 "\n落在: " + m.FilePath;
         }
@@ -787,12 +1145,18 @@ namespace AgentHubMcp
                 sb.AppendLine("--- " + m.id + " | from " + m.from + " | " + m.type + " | state " + m.state);
                 if (m.subject != null && m.subject.Length > 0) sb.AppendLine("主题: " + m.subject);
                 if (m.reply_to != null && m.reply_to.Length > 0) sb.AppendLine("回复: " + m.reply_to);
+                if (m.project_id.Length > 0) sb.AppendLine("项目: " + m.project_id + " | 目录: " + m.workspace);
+                else sb.AppendLine("项目: 未分配（不要猜测目录；请让用户在 AgentHub 中确认）");
+                if (m.workflow_id.Length > 0)
+                    sb.AppendLine("工作流: " + m.workflow_id + " | run " + m.run_id + " | step " + m.step_id);
+                sb.AppendLine("投递: " + (m.delivery_state.Length > 0 ? m.delivery_state : "unknown") +
+                    (m.delivery_error.Length > 0 ? " | " + m.delivery_error : ""));
                 if (m.files.Count > 0) sb.AppendLine("文件: " + string.Join("; ", m.files.ToArray()));
                 sb.AppendLine("正文:");
                 sb.AppendLine(m.body);
             }
             sb.AppendLine();
-            sb.Append("处理完记得用 msg_mark 把消息标成 read（看过）或 done（做完）。");
+            sb.Append("开始处理时标 working；需要补充信息标 input_required；完成标 done；无法完成标 failed。");
             return sb.ToString();
         }
 
@@ -802,7 +1166,7 @@ namespace AgentHubMcp
             string id = S(a, "id");
             string state = S(a, "state").ToLower();
             if (id.Length == 0) return "缺少 id";
-            if (state != "read" && state != "done" && state != "new") return "state 只能是 read / done / new";
+            if (!Bus.ValidTaskState(state)) return "state 只能是 read / working / input_required / done / failed / new";
             string who = S(a, "agent");
             who = who.Length > 0 ? Bus.IdOf(who) : Self;
             if (who.Length == 0) return "不知道消息在谁的收件箱里：请设置 AGENTHUB_AGENT 或传 agent";

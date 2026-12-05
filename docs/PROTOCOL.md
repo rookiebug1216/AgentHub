@@ -6,7 +6,7 @@
 
 ```
 bus\
-  agents.json          在线表与能力表（人写也认，读不到就当空）
+  agents.json          宿主发布的稳定身份与能力表（按 busId 去重；手工维护也兼容）
   inbox\
     doubao\            豆包收件箱
     trae\              Trae CN 收件箱
@@ -47,10 +47,11 @@ bus\
 ## 规则
 
 1. **只追加，不改写别人的消息**。同 id 冲突时序号自动递增（`-0001`→`-0002`）。
-2. `state` 只有收件方和宿主能改。
+2. `state` 由收件方、宿主或本机可信的管理命令修改；`done` 不会被普通 `read` 回退，`new` 可用于重新待处理。
 3. 文件路径必须是绝对路径；不要在这里放二进制内容。
-4. 全部留在本地，不联网、不上传。
-5. 归档由宿主或人工把 `state=done` 的消息移到 `archive\<YYYY-MM>\`。
+4. 全部留在本地，不联网、不上传。总线没有用户级权限隔离，`from`、`agent` 参数仅用于本机身份指定，不能当作安全认证。
+5. 归档由人工或外部工具把 `state=done` 的消息移到 `archive\<YYYY-MM>\`；当前版本不会自动移动已完成消息，但 ID 查重会递归扫描月度归档目录。
+6. 发送和状态更新使用本地命名互斥锁、同目录临时文件及原子替换，避免并发写入产生半截 JSON 或用旧内容覆盖新状态。
 
 ## MCP 服务端（AgentHubMcp.exe）
 
@@ -61,11 +62,11 @@ bus\
 | 工具 | 入参 | 作用 |
 |---|---|---|
 | `agents_list` | — | 返回 agent 列表、能力、未读数 |
-| `msg_send` | `to, body`（可选 `type` `subject` `reply_to` `files`） | 往对方 inbox 写一条消息 |
-| `msg_inbox` | `agent?` `unread_only?`（默认 true）`limit?`（默认 10，上限 50） | 读收件箱 |
-| `msg_mark` | `id, state`（`read` / `done`） | 标记已读 / 完成 |
+| `msg_send` | `to, body`；可选 `type` `subject` `reply_to` `from` `project_id`；`files` 为字符串数组 | 往对方 inbox 写一条消息；回复自动继承项目和工作流关联 |
+| `msg_inbox` | `agent?`；`unread_only` 为布尔值（默认 true）；`limit` 为整数（默认 10，上限 50） | 读收件箱，返回项目、工作流和投递状态 |
+| `msg_mark` | `id, state`（`read` / `working` / `input_required` / `done` / `failed` / `new`）；可选 `agent` | 更新任务状态，不改写宿主投递证据 |
 
-身份靠环境变量 `AGENTHUB_AGENT`（`doubao` / `trae` / `workbuddy`）；不加就得在参数里传 `from` / `agent`。
+身份优先使用显式 `from` / `agent`，否则使用环境变量 `AGENTHUB_AGENT`（`doubao` / `trae` / `workbuddy`）。`files` 也兼容单个路径或分号分隔字符串，但标准 MCP 客户端应按 schema 传字符串数组。
 
 打印每个客户端的配置片段：
 
@@ -86,8 +87,8 @@ AgentHubMcp.exe --config
 ```
 AgentHubMcp.exe --cli agents
 AgentHubMcp.exe --cli inbox  --agent doubao [--all] [--limit N]
-AgentHubMcp.exe --cli send   --from doubao --to trae --type task --subject 标题 --body 正文 [--files "A;B"] [--reply-to ID]
-AgentHubMcp.exe --cli mark   --agent doubao --id 20261129-000942-0001 --state read|done
+AgentHubMcp.exe --cli send   --from doubao --to trae --type task --subject 标题 --body 正文 [--files "A;B"] [--reply-to ID] [--project-id ID]
+AgentHubMcp.exe --cli mark   --agent doubao --id 20261129-000942-0001 --state read|working|input_required|done|failed|new
 AgentHubMcp.exe --cli help
 ```
 
@@ -95,16 +96,29 @@ AgentHubMcp.exe --cli help
 
 配套 skill：`skills\agenthub-bus\SKILL.md`（源文件就在程序的 `skills\agenthub-bus\` 下，`install.ps1` 会按各客户端的技能目录装进去：豆包 `.user_skills\agenthub-bus\`、WorkBuddy `.workbuddy\skills\agenthub-bus\`）。skill 里就是上面这四条命令的用法和规矩。
 
+## 项目与工作流字段
+
+消息 JSON 新增可选字段：`project_id / workspace / workflow_id / run_id / step_id / correlation_id`，以及宿主维护的 `delivery_state / delivery_error / delivered_at / delivery_attempts / task_updated_at`。旧消息缺少这些字段时按空值读取。
+
+- `project_id` 必须存在于宿主发布的 `bus/projects.json`；`workspace` 是发送时的项目目录快照。
+- `reply_to` 指向原消息时自动继承项目和工作流关联；显式项目与原项目冲突会被拒绝。
+- 普通 Agent 不能自行设置 `run_id / step_id`；这些字段由宿主工作流创建任务时写入。
+- `delivery_state=submitted` 只表示已经粘贴并回车，不代表 Agent 已接收或完成；任务是否完成看 `state`。
+- 存在已注册项目后，自动投递严格按“客户端 + 项目 + 已确认 HWND”匹配；没有项目或没有有效绑定的消息会阻断，不回退到当前窗口。
+
 ## 自动投递（新消息直接把对方唤醒）
 
 光把消息写进收件箱没用——对方的 agent 不知道有事，人不在就没人处理。所以宿主每 3 秒扫一次总线，发现某个 agent 的未读数增加时：
 
-1. 切到它的标签，把它的窗口提到前台
-2. 普通客户端按 `agents.json` 里的 `boxX / boxY` 依次探几个高度：`boxY`、`boxY-0.14`、`boxY-0.28`、`boxY-0.42`；Trae 只使用当前窗口已确认的校准点，不向其他区域试探
-3. 每个候选点都执行"点一下 → 粘贴 → 清空剪贴板 → Ctrl+A / Ctrl+C 读回比对"，复制不到目标文本就不回车
-4. 所有候选点都未通过校验就不发送，把消息登记为本地失败重试
+1. 未注册任何项目的过渡模式按 `busId` 选择一个可用窗口；一旦存在项目，必须按 `project_id + busId + 窗口绑定 HWND` 严格匹配。无项目、无绑定、证据失效、冲突或未校准时记录阻塞原因，禁止改投当前/上一个/第一个同类型窗口。一轮只操作一个前台窗口
+2. 切到目标标签并确认目标窗口确实处于前台；前台切换失败立即中止，不发送键盘事件
+3. 点击候选位置后先清空剪贴板并执行 `Ctrl+A / Ctrl+C`：只有读回为空才认为焦点区域可安全粘贴；读到任何已有文字都立即停止，避免覆盖草稿，也不继续试探其他区域
+4. 粘贴任务文本，再次清空剪贴板并 `Ctrl+A / Ctrl+C` 读回比对；只有完整匹配（或长文本前缀匹配）才按回车，否则不发送。结束后尽力恢复调用前的文本或剪贴板对象
+5. 所有候选点都未通过校验就不发送，把消息登记为本地失败重试；Trae 未校准属于阻断状态，不进入盲目重试
 
-第 3 步必须先清空预置在剪贴板里的任务文本：如果点空后直接复制，剪贴板可能仍保留任务文本，旧实现会因此误判为粘贴成功。读回比对是本地操作，零 token。普通客户端保留多档探测用于适应布局变化；Trae 为防止误入 IDE，不探测未确认的位置。
+普通客户端只有在读回为空时才继续尝试其他高度：`boxY`、`boxY-0.14`、`boxY-0.28`、`boxY-0.42`；Trae 只使用当前窗口已确认的校准点，不向其他区域试探。读回比对是本地操作，零 token。
+
+同一客户端的多个账号标签共享一个邮箱。逐 Agent 的 `autoDeliver` 只决定该标签能否被选为投递入口，不是账号级消息隔离；如果当前账号关闭了自动投递，宿主会尝试选择同类型的其他已启用标签。
 
 **Trae 不通过启动参数强制 Agent/IDE 模式，也不写死项目。** 同进程的新窗口只登记，不自动替换当前目标；用户需通过「这个应用的其他窗口」手动选择 Agent 聊天窗口，再执行「校准当前 Trae 聊天输入框」。校准绑定当前窗口对象，切换窗口或重启宿主后需重新确认；未确认时消息保留在收件箱，不粘贴、不回车，校准后只重新排队这些被阻断的消息。
 
@@ -120,7 +134,7 @@ AgentHubMcp.exe --cli help
 处理完请执行：AgentHubMcp.exe --cli mark --agent workbuddy --id 20261129-005627-0001 --state done
 ```
 
-顶栏「协同」提供协同总开关、自动投递总开关和逐 Agent 控制；新配置的自动投递默认关闭。协同总开关关闭时不扫描总线；自动投递总开关或某个 Agent 的开关关闭时，只保留收件箱和角标。右键标签仍可切换当前 Agent 的自动投递，也可点「现在投递最新一条（含回车）」手动触发。
+顶栏「协同」提供协同总开关、自动投递总开关和逐 Agent 控制；新配置的全局及逐 Agent 自动投递均默认关闭。旧配置缺少逐 Agent `autoDeliver` 字段时按旧版行为迁移为允许；一旦用户显式关闭，后续升级不会重新打开。协同总开关关闭时不扫描总线；自动投递总开关关闭时只保留收件箱和角标。所有同类型标签都关闭逐 Agent 投递时，该邮箱不会自动执行；右键手动投递不受此限制。
 
 省额度（token）的三条规矩：
 
@@ -147,7 +161,8 @@ AgentHubMcp.exe --cli help
 
 整个程序不依赖写死的绝对路径，配置里只要进程名就能认出窗口：
 
-- **程序位置随便放**：`bus` 目录按 `exe` 所在位置推算（也可以用环境变量 `AGENTHUB_BUS` 指定），`skills`、`agents.json` 同理，跟盘符无关。
+- **程序位置随便放**：优先使用环境变量 `AGENTHUB_BUS`；未指定时，宿主和 MCP/CLI 都先尝试 exe 所在目录，若该目录不可写则统一回退到 `%LOCALAPPDATA%\AgentHub\bus`，配置文件也放在 `%LOCALAPPDATA%\AgentHub\agents.json`，不会出现两个程序各写一套总线。`skills` 仍由 `AGENTHUB_HOME` / 安装目录定位。
+- **稳定总线身份**：每个标签的 `busId` 独立于随机标签 `id` 和显示名；旧配置首次加载时，内置 `doubao/trae/workbuddy` 按 `procName/exe` 找回规范身份，自定义客户端优先沿用旧显示名推导结果，补齐后写回。账号克隆复制来源的 `busId`，因此同一客户端类型继续共享邮箱。宿主按 `busId` 去重发布 `bus\agents.json`。
 - **`agents.json` 里 `exe` 可以为空**：只写 `procName`（进程名，如 `Doubao` / `Trae CN` / `WorkBuddy`）。宿主会按进程名找窗口；需要真路径时（比如启动客户端）会从正在运行的进程里把路径找回来并写回配置。
 - **窗口挑选**：优先按 `titleLike` 前缀，其次同进程的 `Chrome_WidgetWin_*` 主窗；同时按面积挑最大的、自动跳过 `AI__plugin` 之类的小悬浮窗，所以不用像以前那样把会话标题写进配置。
 - **装 skill / 写 Trae MCP**：跑一次 `install.ps1`，它按自己所在目录算路径、把目录写进用户 PATH、设置 `AGENTHUB_HOME`、按需更新两个客户端的 skill、把 `agenthub` 写进 Trae 的 `mcp.json`（原文件备份 `.bak`）。不想改的项用 `-SkipPath / -SkipSkill / -SkipTrae`。
