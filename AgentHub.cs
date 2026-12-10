@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
+﻿// AgentHub — 把多个 AI 桌面客户端托管进一个窗口的标签页里
 // 编译：csc /target:winexe /win32manifest:app.manifest ...
 using System;
 using System.Collections;
@@ -12,10 +12,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
-using System.Windows.Automation;
 using System.Web.Script.Serialization;
-using AgentHub.Core;
-using AgentHub.Workflow;
 
 namespace AgentHub
 {
@@ -38,43 +35,9 @@ namespace AgentHub
         [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int idx, int val);
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int idx, IntPtr val);
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
-        [StructLayout(LayoutKind.Sequential)]
-        public struct GUITHREADINFO
-        {
-            public int cbSize;
-            public uint flags;
-            public IntPtr hwndActive;
-            public IntPtr hwndFocus;
-            public IntPtr hwndCapture;
-            public IntPtr hwndMenuOwner;
-            public IntPtr hwndMoveSize;
-            public IntPtr hwndCaret;
-            public RECT rcCaret;
-        }
-
-        [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint threadId, ref GUITHREADINFO info);
-        [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, int msg, IntPtr wParam, StringBuilder lParam, uint flags, uint timeoutMs, out IntPtr result);
-        public const uint SMTO_ABORTIFHUNG = 0x0002;
-        public const int WM_GETTEXT = 0x000D;
-        public const int WM_GETTEXTLENGTH = 0x000E;
-
         [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
         [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
-        [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, IntPtr dwExtraInfo);
-        [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-        [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
-
-        // 前台窗口属于哪个进程（诊断粘贴用）
-        public static int ForegroundPid()
-        {
-            uint p = 0;
-            IntPtr h = GetForegroundWindow();
-            if (h == IntPtr.Zero) return 0;
-            GetWindowThreadProcessId(h, out p);
-            return (int)p;
-        }
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder buf, ref int size);
@@ -429,18 +392,10 @@ namespace AgentHub
         public string titleLike { get; set; }
         public List<string> knownCls { get; set; }
         public List<AccountCfg> accounts { get; set; }
-        // 输入框在窗口里的相对位置（用来点输入框）。-1 表示还没校准，按客户端名给默认值
-        public double boxX { get; set; }
-        public double boxY { get; set; }
-        // 总线身份独立于随机标签 id 和可随时修改的显示名；旧配置加载时自动补齐
-        public string busId { get; set; }
-        // 该标签是否允许被选为自动投递目标；同类型账号标签共享一个总线邮箱
-        public bool autoDeliver { get; set; }
 
         public AgentCfg()
         {
             id = Guid.NewGuid().ToString("N").Substring(0, 8);
-            busId = "";
             name = "";
             exe = "";
             args = "";
@@ -448,10 +403,6 @@ namespace AgentHub
             titleLike = "";
             knownCls = new List<string>();
             accounts = new List<AccountCfg>();
-            boxX = -1;
-            boxY = -1;
-            // 新标签默认只保留消息和角标，避免未经确认就模拟粘贴并回车
-            autoDeliver = false;
         }
     }
 
@@ -979,14 +930,12 @@ namespace AgentHub
         public int pid { get; set; }
         public long startedUtcTicks { get; set; }
         public string exe { get; set; }
-        public string busId { get; set; }
-        // 随机标签 id 用于区分共享 busId 的不同账号；退出宿主时不依赖它
+        // 拥有该进程的标签 id，用来区分同客户端的不同账号标签；退出宿主时不依赖它
         public string ownerCfgId { get; set; }
 
         public OwnedProcessCfg()
         {
             exe = "";
-            busId = "";
             ownerCfgId = "";
         }
     }
@@ -997,31 +946,19 @@ namespace AgentHub
         public WinState win { get; set; }
         public string active { get; set; }
         public bool autoStart { get; set; }
-        // 协同总开关：关闭后不扫描总线、不刷新角标，也不自动投递
-        public bool coopEnabled { get; set; }
-        // 自动投递总开关：关闭后仍保留消息和角标，但不让任何 Agent 自动执行
-        public bool autoDeliver { get; set; }
         // 即使标签被移除或宿主重启，也要保留尚未确认退出的拥有进程记录
         public List<OwnedProcessCfg> ownedProcesses { get; set; }
-        // 项目注册表与窗口级绑定独立保存；旧配置没有这两个字段时按空列表迁移
-        public List<ProjectCfg> projects { get; set; }
-        public List<WindowBindingCfg> windowBindings { get; set; }
 
         public AppConfig()
         {
             agents = new List<AgentCfg>();
             win = new WinState();
             active = "";
-            coopEnabled = true;
-            // 新用户先使用消息通知，主动确认后再开启自动粘贴与回车
-            autoDeliver = false;
             ownedProcesses = new List<OwnedProcessCfg>();
-            projects = new List<ProjectCfg>();
-            windowBindings = new List<WindowBindingCfg>();
         }
     }
 
-    // 宿主与 MCP 必须使用同一套数据目录规则，否则安装目录不可写时会读写两个不同的 bus
+    // 配置文件的目录规则：安装目录不可写时回退到 LocalApplicationData
     static class AppPaths
     {
         public static string ExeDir
@@ -1050,17 +987,6 @@ namespace AgentHub
             }
         }
 
-        public static string BusRoot
-        {
-            get
-            {
-                string explicitRoot = Environment.GetEnvironmentVariable("AGENTHUB_BUS");
-                if (!string.IsNullOrEmpty(explicitRoot))
-                    return Path.GetFullPath(explicitRoot);
-                return Path.Combine(DataDir, "bus");
-            }
-        }
-
         static bool CanWrite(string dir)
         {
             try
@@ -1075,686 +1001,6 @@ namespace AgentHub
         }
     }
 
-    // ---------------------------------------------------------------- 消息总线
-    // 三个托管应用彼此看不见上下文，靠这个本地目录交换任务/结论；一条消息一个 json
-    class BusMsg
-    {
-        public string id;
-        public string from;
-        public string to;
-        public string type;
-        public string reply_to;
-        public string subject;
-        public string body;
-        public List<string> files = new List<string>();
-        public string created;
-        public string state;
-        public string project_id;
-        public string workspace;
-        public string workflow_id;
-        public string run_id;
-        public string step_id;
-        public string correlation_id;
-        public string delivery_state;
-        public string delivery_error;
-        public string delivered_at;
-        public string task_updated_at;
-        public int delivery_attempts;
-        public string FilePath;
-
-        public BusMsg()
-        {
-            id = ""; from = ""; to = ""; type = ""; subject = ""; body = "";
-            reply_to = ""; created = ""; state = "new"; FilePath = "";
-            project_id = ""; workspace = ""; workflow_id = ""; run_id = "";
-            step_id = ""; correlation_id = ""; delivery_state = "pending";
-            delivery_error = ""; delivered_at = ""; task_updated_at = "";
-        }
-
-        public string OneLine()
-        {
-            string t = subject != null && subject.Length > 0 ? subject : (body != null ? body : "");
-            t = t.Replace("\r", " ").Replace("\n", " ");
-            if (t.Length > 60) t = t.Substring(0, 60) + "…";
-            return t;
-        }
-    }
-
-    static class Bus
-    {
-        public static string Root = "";
-
-        public static void Init(string hubDir)
-        {
-            try
-            {
-                // 显式 AGENTHUB_BUS 的优先级最高；否则跟随配置目录，避免宿主与 MCP 各写一份
-                Root = AppPaths.BusRoot;
-                Directory.CreateDirectory(Root);
-                Directory.CreateDirectory(Path.Combine(Root, "inbox"));
-                Directory.CreateDirectory(Path.Combine(Root, "archive"));
-                string[] ids = { "doubao", "trae", "workbuddy" };
-                for (int i = 0; i < ids.Length; i++) Directory.CreateDirectory(Inbox(ids[i]));
-            }
-            catch { Root = ""; }
-        }
-
-        public static bool Ready { get { return Root.Length > 0 && Directory.Exists(Root); } }
-
-        public static string Inbox(string agent)
-        {
-            // 所有外部身份都先经过白名单式字符清洗，阻止 .. / 分隔符穿出 inbox
-            string safe = IdOf(agent);
-            if (safe.Length == 0 || safe == "." || safe == "..")
-                throw new ArgumentException("无效的 agent id：" + (agent ?? ""));
-            return Path.Combine(Path.Combine(Root, "inbox"), safe);
-        }
-
-        public static bool ValidType(string type)
-        {
-            return type == "task" || type == "result" || type == "question" || type == "note";
-        }
-
-        public static bool ValidTaskState(string state)
-        {
-            return state == "new" || state == "read" || state == "working" ||
-                state == "input_required" || state == "done" || state == "failed";
-        }
-
-        // 将项目 ID 与目录快照发布给 MCP/CLI；这里不发布窗口 HWND、标题或进程路径。
-        public static void WriteProjectCatalog(List<ProjectCfg> projects)
-        {
-            if (!Ready || projects == null) return;
-            try
-            {
-                ProjectCatalog catalog = new ProjectCatalog();
-                catalog.projects = projects;
-                AtomicWriteText(Path.Combine(Root, "projects.json"),
-                    new JavaScriptSerializer().Serialize(catalog), true);
-            }
-            catch { }
-        }
-
-        // 跨进程互斥：宿主角标、MCP 和 CLI 可能同时写同一批消息
-        static Mutex Gate()
-        {
-            return new Mutex(false, @"Local\AgentHub.Bus.v1");
-        }
-
-        // 同目录临时文件 + File.Replace，保证读者不会看到只写了一半的 JSON。
-        // 目标不存在时用 File.Move 原子发布；不采用先删目标再移动的方式。
-        public static void AtomicWriteText(string path, string text, bool overwrite = true)
-        {
-            string dir = Path.GetDirectoryName(path);
-            Directory.CreateDirectory(dir);
-            if (!overwrite && File.Exists(path)) throw new IOException("目标文件已存在：" + path);
-            string tmp = Path.Combine(dir, ".tmp-" + Guid.NewGuid().ToString("N"));
-            try
-            {
-                using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false)))
-                {
-                    sw.Write(text);
-                    sw.Flush();
-                    fs.Flush(true);
-                }
-                if (overwrite && File.Exists(path)) File.Replace(tmp, path, null);
-                else File.Move(tmp, path);
-            }
-            finally
-            {
-                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-            }
-        }
-
-        // id 在任一收件箱或归档（含 YYYY-MM 子目录）里出现过就算用过
-        public static bool IdUsedAnywhere(string id)
-        {
-            try
-            {
-                string f = id + ".json";
-                string inbox = Path.Combine(Root, "inbox");
-                if (Directory.Exists(inbox) && Directory.GetFiles(inbox, f, SearchOption.AllDirectories).Length > 0)
-                    return true;
-                string arch = Path.Combine(Root, "archive");
-                if (Directory.Exists(arch) && Directory.GetFiles(arch, f, SearchOption.AllDirectories).Length > 0)
-                    return true;
-            }
-            catch { }
-            return false;
-        }
-
-        // 标签名 → 总线 id（改名、加后缀都要认得出是哪个应用）
-        public static string IdOf(string name)
-        {
-            if (name == null || name.Length == 0) return "";
-            string n = name.ToLowerInvariant();
-            if (n.IndexOf("doubao") >= 0 || n.IndexOf("豆包") >= 0) return "doubao";
-            if (n.IndexOf("trae") >= 0) return "trae";
-            if (n.IndexOf("workbuddy") >= 0 || n.IndexOf("work buddy") >= 0) return "workbuddy";
-            string s = Regex.Replace(name, "[^0-9A-Za-z._-]+", "").ToLowerInvariant();
-            return s.Length > 0 ? s : "agent";
-        }
-
-        // 配置身份只在迁移/显式修改时计算，之后重命名标签不会改变邮箱。
-        // 内置客户端按 procName/exe 找回规范类型；自定义客户端优先沿用旧版显示名目录。
-        public static string IdOfCfg(AgentCfg c)
-        {
-            if (c == null) return "";
-            if (!string.IsNullOrEmpty(c.busId))
-            {
-                string configured = IdOf(c.busId);
-                // 空串会被 IdOf 归一为 agent，所以必须先判断原始值，不能把无效配置误当成显式身份
-                if (configured.Length > 0 && configured != "agent" && configured != "." && configured != "..")
-                    return configured;
-                if (c.busId == "agent") return "agent";
-            }
-            string procId = IdOf(c.procName);
-            string exeId = "";
-            try { exeId = IdOf(Path.GetFileNameWithoutExtension(c.exe ?? "")); }
-            catch { exeId = ""; }
-            if (procId == "doubao" || procId == "trae" || procId == "workbuddy") return procId;
-            if (exeId == "doubao" || exeId == "trae" || exeId == "workbuddy") return exeId;
-            if (!string.IsNullOrEmpty(c.name)) return IdOf(c.name);
-            if (procId.Length > 0) return procId;
-            return exeId == "." || exeId == ".." ? "" : exeId;
-        }
-
-        public static string NameOf(string id)
-        {
-            if (id == "doubao") return "Doubao";
-            if (id == "trae") return "Trae CN";
-            if (id == "workbuddy") return "WorkBuddy";
-            return id;
-        }
-
-        // 把当前配置里的稳定总线身份发布给 MCP。多账号标签只发布一条共享邮箱记录。
-        public static void WriteAgentRegistry(List<AgentCfg> agents)
-        {
-            if (!Ready || agents == null) return;
-            try
-            {
-                Dictionary<string, object> root = new Dictionary<string, object>();
-                List<object> list = new List<object>();
-                HashSet<string> seen = new HashSet<string>();
-                foreach (AgentCfg a in agents)
-                {
-                    string bid = IdOfCfg(a);
-                    if (bid.Length == 0 || !seen.Add(bid)) continue;
-                    Directory.CreateDirectory(Inbox(bid));
-                    Dictionary<string, object> g = new Dictionary<string, object>();
-                    g["id"] = bid;
-                    g["name"] = NameOf(bid);
-                    // 能力沿用协议现有字段；不把本机路径、账号目录或随机标签 id 写进总线
-                    g["supports"] = new object[] { "task", "result", "question", "note" };
-                    list.Add(g);
-                }
-                root["agents"] = list;
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                AtomicWriteText(Path.Combine(Root, "agents.json"), js.Serialize(root));
-            }
-            catch { }
-        }
-
-        static string J(string s)
-        {
-            if (s == null) return "\"\"";
-            StringBuilder sb = new StringBuilder("\"");
-            for (int i = 0; i < s.Length; i++)
-            {
-                char c = s[i];
-                if (c == '"') sb.Append("\\\"");
-                else if (c == '\\') sb.Append("\\\\");
-                else if (c == '\n') sb.Append("\\n");
-                else if (c == '\r') sb.Append("\\r");
-                else if (c == '\t') sb.Append("\\t");
-                else if (c < 32) sb.Append("\\u").Append(((int)c).ToString("x4"));
-                else sb.Append(c);
-            }
-            sb.Append("\"");
-            return sb.ToString();
-        }
-
-        static string Render(BusMsg m)
-        {
-            StringBuilder sb = new StringBuilder();
-            sb.Append("{\n");
-            sb.Append("  \"id\": ").Append(J(m.id)).Append(",\n");
-            sb.Append("  \"from\": ").Append(J(m.from)).Append(",\n");
-            sb.Append("  \"to\": ").Append(J(m.to)).Append(",\n");
-            sb.Append("  \"type\": ").Append(J(m.type)).Append(",\n");
-            sb.Append("  \"reply_to\": ").Append(J(m.reply_to)).Append(",\n");
-            sb.Append("  \"subject\": ").Append(J(m.subject)).Append(",\n");
-            sb.Append("  \"body\": ").Append(J(m.body)).Append(",\n");
-            sb.Append("  \"files\": [");
-            for (int i = 0; i < m.files.Count; i++)
-            {
-                if (i > 0) sb.Append(", ");
-                sb.Append(J(m.files[i]));
-            }
-            sb.Append("],\n");
-            sb.Append("  \"created\": ").Append(J(m.created)).Append(",\n");
-            sb.Append("  \"state\": ").Append(J(m.state)).Append(",\n");
-            sb.Append("  \"project_id\": ").Append(J(m.project_id)).Append(",\n");
-            sb.Append("  \"workspace\": ").Append(J(m.workspace)).Append(",\n");
-            sb.Append("  \"workflow_id\": ").Append(J(m.workflow_id)).Append(",\n");
-            sb.Append("  \"run_id\": ").Append(J(m.run_id)).Append(",\n");
-            sb.Append("  \"step_id\": ").Append(J(m.step_id)).Append(",\n");
-            sb.Append("  \"correlation_id\": ").Append(J(m.correlation_id)).Append(",\n");
-            sb.Append("  \"delivery_state\": ").Append(J(m.delivery_state)).Append(",\n");
-            sb.Append("  \"delivery_error\": ").Append(J(m.delivery_error)).Append(",\n");
-            sb.Append("  \"delivered_at\": ").Append(J(m.delivered_at)).Append(",\n");
-            sb.Append("  \"task_updated_at\": ").Append(J(m.task_updated_at)).Append(",\n");
-            sb.Append("  \"delivery_attempts\": ").Append(m.delivery_attempts.ToString()).Append("\n");
-            sb.Append("}\n");
-            return sb.ToString();
-        }
-
-        static string G(Dictionary<string, object> d, string k)
-        {
-            object v;
-            if (d != null && d.TryGetValue(k, out v) && v != null) return v as string ?? v.ToString();
-            return "";
-        }
-
-        public static string ReadAllShared(string path)
-        {
-            // 允许其他进程替换/删除目标；否则宿主每 3 秒读消息会和 MCP 的原子状态更新互相占用
-            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete))
-            using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
-                return sr.ReadToEnd();
-        }
-
-        public static BusMsg Load(string path)
-        {
-            try
-            {
-                string txt = ReadAllShared(path);
-                Dictionary<string, object> d = new JavaScriptSerializer().DeserializeObject(txt) as Dictionary<string, object>;
-                if (d == null) return null;
-                BusMsg m = new BusMsg();
-                m.id = G(d, "id");
-                m.from = G(d, "from");
-                m.to = G(d, "to");
-                m.type = G(d, "type");
-                m.reply_to = G(d, "reply_to");
-                m.subject = G(d, "subject");
-                m.body = G(d, "body");
-                m.created = G(d, "created");
-                m.state = G(d, "state");
-                if (m.state.Length == 0) m.state = "new";
-                m.project_id = G(d, "project_id");
-                m.workspace = G(d, "workspace");
-                m.workflow_id = G(d, "workflow_id");
-                m.run_id = G(d, "run_id");
-                m.step_id = G(d, "step_id");
-                m.correlation_id = G(d, "correlation_id");
-                m.delivery_state = G(d, "delivery_state");
-                m.delivery_error = G(d, "delivery_error");
-                m.delivered_at = G(d, "delivered_at");
-                m.task_updated_at = G(d, "task_updated_at");
-                int attempts;
-                if (int.TryParse(G(d, "delivery_attempts"), out attempts)) m.delivery_attempts = attempts;
-                // 旧 JSON 缺少新字段时统一转为非 null 字符串，避免路由和界面空引用。
-                if (m.project_id == null) m.project_id = "";
-                if (m.workspace == null) m.workspace = "";
-                if (m.workflow_id == null) m.workflow_id = "";
-                if (m.run_id == null) m.run_id = "";
-                if (m.step_id == null) m.step_id = "";
-                if (m.correlation_id == null) m.correlation_id = "";
-                if (m.delivery_state == null) m.delivery_state = "";
-                if (m.delivery_error == null) m.delivery_error = "";
-                if (m.delivered_at == null) m.delivered_at = "";
-                if (m.task_updated_at == null) m.task_updated_at = "";
-                if (m.reply_to == null) m.reply_to = "";
-                if (m.subject == null) m.subject = "";
-                if (m.body == null) m.body = "";
-                if (m.from == null) m.from = "";
-                if (m.to == null) m.to = "";
-                if (m.type == null) m.type = "";
-                object fl;
-                if (d.TryGetValue("files", out fl) && fl is object[])
-                {
-                    object[] arr = (object[])fl;
-                    for (int i = 0; i < arr.Length; i++) if (arr[i] != null) m.files.Add(arr[i].ToString());
-                }
-                m.FilePath = path;
-                return m;
-            }
-            catch { return null; }
-        }
-
-        public static BusMsg Send(string from, string to, string type, string subject, string body,
-            List<string> files, string replyTo)
-        {
-            string err;
-            return Send(from, to, type, subject, body, files, replyTo, null, false, out err);
-        }
-
-        public static BusMsg Send(string from, string to, string type, string subject, string body,
-            List<string> files, string replyTo, MessageContext context, bool trustedWorkflow, out string err)
-        {
-            err = "";
-            if (!Ready) { err = "总线未初始化"; return null; }
-            bool got = false;
-            Mutex gate = Gate();
-            try
-            {
-                got = gate.WaitOne(5000);
-                if (!got) { err = "总线锁等待超时"; return null; }
-                string safeTo = IdOf(to);
-                string safeFrom = IdOf(from);
-                string msgType = type != null && type.Length > 0 ? type : "task";
-                if (!ValidType(msgType)) { err = "不支持的消息类型"; return null; }
-                BusMsg m = new BusMsg();
-                m.from = safeFrom;
-                m.to = safeTo;
-                m.type = msgType;
-                m.subject = subject != null ? subject : "";
-                m.body = body != null ? body : "";
-                m.reply_to = replyTo != null ? replyTo : "";
-                m.created = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
-                m.state = "new";
-                m.delivery_state = "pending";
-                m.task_updated_at = m.created;
-
-                List<ProjectCfg> projects = ReadProjects();
-                MessageContext inherited = null;
-                if (m.reply_to.Length > 0)
-                {
-                    BusMsg original = FindMessageById(m.reply_to);
-                    if (original == null) { err = "reply_to 原消息不存在：" + m.reply_to; return null; }
-                    inherited = new MessageContext();
-                    inherited.projectId = original.project_id ?? "";
-                    inherited.workspace = original.workspace ?? "";
-                    inherited.workflowId = original.workflow_id ?? "";
-                    inherited.runId = original.run_id ?? "";
-                    inherited.stepId = original.step_id ?? "";
-                    inherited.correlationId = original.correlation_id ?? "";
-                }
-
-                string requestedProject = context != null ? (context.projectId ?? "") : "";
-                if (requestedProject.Length == 0 && inherited != null) requestedProject = inherited.projectId;
-                ProjectCfg project = ProjectManager.FindProject(projects, requestedProject);
-                if (requestedProject.Length > 0)
-                {
-                    if (project == null) { err = "project_id 不在项目注册表：" + requestedProject; return null; }
-                    m.project_id = project.id;
-                    m.workspace = project.rootPath;
-                }
-                if (inherited != null)
-                {
-                    if (m.project_id.Length > 0 && inherited.projectId.Length > 0 && m.project_id != inherited.projectId)
-                    {
-                        err = "reply_to 属于另一个项目，不能改发";
-                        return null;
-                    }
-                    m.workflow_id = inherited.workflowId;
-                    m.run_id = inherited.runId;
-                    m.step_id = inherited.stepId;
-                    m.correlation_id = inherited.correlationId;
-                    if (m.project_id.Length == 0) m.workspace = inherited.workspace;
-                }
-                if (trustedWorkflow && context != null)
-                {
-                    if (m.workflow_id.Length == 0) m.workflow_id = context.workflowId ?? "";
-                    if (m.run_id.Length == 0) m.run_id = context.runId ?? "";
-                    if (m.step_id.Length == 0) m.step_id = context.stepId ?? "";
-                    if (m.correlation_id.Length == 0) m.correlation_id = context.correlationId ?? "";
-                }
-                if (files != null) m.files.AddRange(files);
-
-                string dir = Inbox(safeTo);
-                Directory.CreateDirectory(dir);
-                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmssfff");
-                for (int k = 1; k <= 200; k++)
-                {
-                    string id = stamp + "-" + k.ToString("0000");
-                    if (IdUsedAnywhere(id)) continue;
-                    m.id = id;
-                    string path = Path.Combine(dir, id + ".json");
-                    try
-                    {
-                        AtomicWriteText(path, Render(m), false);
-                        m.FilePath = path;
-                        return m;
-                    }
-                    catch (IOException) { }
-                }
-                err = "消息序号冲突，写入失败";
-                return null;
-            }
-            catch (Exception ex) { err = ex.Message; return null; }
-            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
-        }
-
-        public static List<ProjectCfg> ReadProjects()
-        {
-            try
-            {
-                string path = Path.Combine(Root, "projects.json");
-                if (!File.Exists(path)) return new List<ProjectCfg>();
-                ProjectCatalog catalog = new JavaScriptSerializer().Deserialize<ProjectCatalog>(ReadAllShared(path));
-                return catalog != null && catalog.projects != null ? catalog.projects : new List<ProjectCfg>();
-            }
-            catch { return new List<ProjectCfg>(); }
-        }
-
-        public static List<BusMsg> Read(string agent, bool unreadOnly)
-        {
-            List<BusMsg> list = new List<BusMsg>();
-            try
-            {
-                string dir = Inbox(agent);
-                if (!Directory.Exists(dir)) return list;
-                string[] fs = Directory.GetFiles(dir, "*.json");
-                Array.Sort(fs, StringComparer.Ordinal);
-                for (int i = 0; i < fs.Length; i++)
-                {
-                    BusMsg m = Load(fs[i]);
-                    if (m == null) continue;
-                    if (unreadOnly && m.state != "new") continue;
-                    list.Add(m);
-                }
-            }
-            catch { }
-            return list;
-        }
-
-        public static int Unread(string agent)
-        {
-            return Read(agent, true).Count;
-        }
-
-        public static BusMsg LatestUnread(string agent)
-        {
-            List<BusMsg> l = Read(agent, true);
-            if (l.Count == 0) return null;
-            // Read 是按文件名升序排的，正常情况最后一条就是最新的；
-            // 但同一秒发两条时文件名顺序和 created 可能不一致，所以再按 created 挑一遍
-            BusMsg best = l[0];
-            for (int i = 1; i < l.Count; i++)
-                if (string.CompareOrdinal(l[i].created, best.created) > 0) best = l[i];
-            return best;
-        }
-
-        public static bool Mark(BusMsg m, string state)
-        {
-            if (m == null || m.FilePath == null || m.FilePath.Length == 0) return false;
-            bool got = false;
-            Mutex gate = Gate();
-            try
-            {
-                got = gate.WaitOne(5000);
-                if (!got) return false;
-                // 锁内重读，避免拿扫描时的旧正文覆盖另一个进程刚更新的状态
-                BusMsg current = Load(m.FilePath);
-                if (current == null) return false;
-                if (current.state == "done" && state == "read")
-                {
-                    m.state = "done";
-                    return true;
-                }
-                current.state = state;
-                current.task_updated_at = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
-                AtomicWriteText(m.FilePath, Render(current));
-                m.state = state;
-                m.task_updated_at = current.task_updated_at;
-                return true;
-            }
-            catch { return false; }
-            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
-        }
-
-        // 工作流恢复或结果查询时按 ID 全局查找原消息（含归档）。
-        public static BusMsg FindMessageById(string id)
-        {
-            if (string.IsNullOrEmpty(id)) return null;
-            try
-            {
-                string fileName = id + ".json";
-                string inbox = Path.Combine(Root, "inbox");
-                if (Directory.Exists(inbox))
-                {
-                    string[] files = Directory.GetFiles(inbox, fileName, SearchOption.AllDirectories);
-                    if (files.Length > 0) return Load(files[0]);
-                }
-                string archive = Path.Combine(Root, "archive");
-                if (Directory.Exists(archive))
-                {
-                    string[] files = Directory.GetFiles(archive, fileName, SearchOption.AllDirectories);
-                    if (files.Length > 0) return Load(files[0]);
-                }
-            }
-            catch { }
-            return null;
-        }
-
-        // 汇总所有 Agent 收件箱与归档中的关联回复。仅用于工作流结果回收，不按正文猜测归属。
-        public static List<BusMsg> FindWorkflowReplies(string runId, string stepId, string replyTo)
-        {
-            List<BusMsg> result = new List<BusMsg>();
-            if (string.IsNullOrEmpty(runId) || string.IsNullOrEmpty(stepId)) return result;
-            try
-            {
-                List<string> files = new List<string>();
-                string inbox = Path.Combine(Root, "inbox");
-                string archive = Path.Combine(Root, "archive");
-                if (Directory.Exists(inbox)) files.AddRange(Directory.GetFiles(inbox, "*.json", SearchOption.AllDirectories));
-                if (Directory.Exists(archive)) files.AddRange(Directory.GetFiles(archive, "*.json", SearchOption.AllDirectories));
-                for (int i = 0; i < files.Count; i++)
-                {
-                    BusMsg m = Load(files[i]);
-                    if (m == null || m.type != "result") continue;
-                    if (m.run_id != runId || m.step_id != stepId) continue;
-                    if (!string.IsNullOrEmpty(replyTo) && m.reply_to != replyTo) continue;
-                    result.Add(m);
-                }
-                result.Sort(delegate(BusMsg a, BusMsg b)
-                {
-                    int c = string.CompareOrdinal(a.created, b.created);
-                    return c != 0 ? c : string.CompareOrdinal(a.id, b.id);
-                });
-            }
-            catch { }
-            return result;
-        }
-
-        // 用户取消尚未回车的消息。已 submitted 的消息不能由宿主撤回，因此这里必须拒绝。
-        public static bool CancelUndelivered(string messageId, out string error)
-        {
-            error = "";
-            BusMsg snapshot = FindMessageById(messageId);
-            if (snapshot == null) { error = "原消息不存在"; return false; }
-            if (snapshot.delivery_state == "submitted") { error = "消息已回车，无法由宿主撤回；请在 Agent 窗口中人工处理"; return false; }
-            bool got = false;
-            Mutex gate = Gate();
-            try
-            {
-                got = gate.WaitOne(5000);
-                if (!got) { error = "总线锁等待超时"; return false; }
-                BusMsg current = Load(snapshot.FilePath);
-                if (current == null) { error = "消息读取失败"; return false; }
-                if (current.delivery_state == "submitted") { error = "消息已回车，不能取消投递"; return false; }
-                current.state = "failed";
-                current.delivery_state = "failed";
-                current.delivery_error = "cancelled_by_user: 用户在流程中心取消，未投递";
-                current.task_updated_at = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
-                AtomicWriteText(current.FilePath, Render(current));
-                return true;
-            }
-            catch (Exception ex) { error = ex.Message; return false; }
-            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
-        }
-
-        // 只更新宿主投递字段。锁内重读可避免覆盖 Agent 刚写入的 working/done 状态。
-        public static bool UpdateDelivery(BusMsg snapshot, string deliveryState, string error, bool attempt)
-        {
-            if (snapshot == null || string.IsNullOrEmpty(snapshot.FilePath)) return false;
-            bool got = false;
-            Mutex gate = Gate();
-            try
-            {
-                got = gate.WaitOne(5000);
-                if (!got) return false;
-                BusMsg current = Load(snapshot.FilePath);
-                if (current == null) return false;
-                if (attempt) current.delivery_attempts++;
-                current.delivery_state = deliveryState ?? "";
-                current.delivery_error = error ?? "";
-                if (deliveryState == "submitted")
-                    current.delivered_at = DateTime.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
-                AtomicWriteText(current.FilePath, Render(current));
-                snapshot.delivery_state = current.delivery_state;
-                snapshot.delivery_error = current.delivery_error;
-                snapshot.delivered_at = current.delivered_at;
-                snapshot.delivery_attempts = current.delivery_attempts;
-                return true;
-            }
-            catch { return false; }
-            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
-        }
-
-        // 人工为未分配/受阻消息指定项目。已提交消息禁止改投，避免跨项目重复执行。
-        public static bool AssignProject(BusMsg snapshot, string projectId, string workspace)
-        {
-            if (snapshot == null || string.IsNullOrEmpty(snapshot.FilePath)) return false;
-            bool got = false;
-            Mutex gate = Gate();
-            try
-            {
-                got = gate.WaitOne(5000);
-                if (!got) return false;
-                BusMsg current = Load(snapshot.FilePath);
-                if (current == null || current.delivery_state == "submitted") return false;
-                current.project_id = projectId ?? "";
-                current.workspace = workspace ?? "";
-                current.delivery_state = "pending";
-                current.delivery_error = "";
-                AtomicWriteText(current.FilePath, Render(current));
-                snapshot.project_id = current.project_id;
-                snapshot.workspace = current.workspace;
-                snapshot.delivery_state = current.delivery_state;
-                snapshot.delivery_error = "";
-                return true;
-            }
-            catch { return false; }
-            finally { if (got) { try { gate.ReleaseMutex(); } catch { } } gate.Dispose(); }
-        }
-
-        public static void Open(string agent)
-        {
-            try
-            {
-                string d = Inbox(agent);
-                Directory.CreateDirectory(d);
-                Process.Start("explorer.exe", "\"" + d + "\"");
-            }
-            catch { }
-        }
-    }
-
     // 一个被接管的窗口（一个应用可能有多窗口：比如 Trae 切换 Agent 模式会再开一个）
     class DockWin
     {
@@ -1766,55 +1012,6 @@ namespace AgentHub
         public bool HasBefore;
         public N.RECT BeforeRect;
         public bool WasMin;      // 接管前本来是不是最小化状态
-    }
-
-    // 为项目路由读取真实 HWND 证据；只枚举和读取，不激活窗口、不发送输入。
-    class HostProjectWindowProvider : IProjectWindowProvider
-    {
-        public WindowEvidence Inspect(long hwnd)
-        {
-            WindowEvidence ev = new WindowEvidence();
-            ev.Hwnd = hwnd;
-            IntPtr h = new IntPtr(hwnd);
-            ev.Exists = hwnd != 0 && N.IsWindow(h);
-            if (!ev.Exists) return ev;
-            ev.Visible = N.IsWindowVisible(h);
-            uint pid = 0;
-            N.GetWindowThreadProcessId(h, out pid);
-            ev.ProcessPath = N.ExeOfPid((int)pid);
-            StringBuilder sb = new StringBuilder(1024);
-            N.GetWindowText(h, sb, sb.Capacity);
-            ev.Title = sb.ToString();
-            return ev;
-        }
-
-        public IList<WindowEvidence> EnumerateClientWindows(string clientType)
-        {
-            List<WindowEvidence> list = new List<WindowEvidence>();
-            string wanted = ProjectManager.NormalizeClient(clientType);
-            N.EnumWindows(delegate(IntPtr h, IntPtr l)
-            {
-                if (!N.IsWindowVisible(h)) return true;
-                uint pid = 0;
-                N.GetWindowThreadProcessId(h, out pid);
-                if (pid == 0) return true;
-                string processName = "";
-                try { processName = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
-                catch { return true; }
-                if (ProjectManager.NormalizeClient(processName) != wanted) return true;
-                WindowEvidence ev = new WindowEvidence();
-                ev.Hwnd = h.ToInt64();
-                ev.Exists = true;
-                ev.Visible = true;
-                ev.ProcessPath = N.ExeOfPid((int)pid);
-                StringBuilder sb = new StringBuilder(1024);
-                N.GetWindowText(h, sb, sb.Capacity);
-                ev.Title = sb.ToString();
-                list.Add(ev);
-                return true;
-            }, IntPtr.Zero);
-            return list;
-        }
     }
 
     class AgentRuntime
@@ -1834,13 +1031,6 @@ namespace AgentHub
         public bool StyleWarned;   // 窗口样式改不动时只提醒一次（通常是权限不一致）
         public Bitmap IconBmp;
         public string Note = "";
-        public int Unread;   // 总线里这个应用还没读的消息条数（标签角标用）
-        // Trae 的校准只绑定当前窗口对象；即使 Windows 复用句柄，也不会误用旧窗口的确认结果
-        public DockWin CalibratedDock;
-        public double CalibratedBoxX = -1;
-        public double CalibratedBoxY = -1;
-        public DockWin CalibrationNoticeDock;
-        public HashSet<string> BlockedDeliveryIds = new HashSet<string>();
         public DateTime LastScan = DateTime.MinValue;
         public WinInfo LastFound;
         // 扫描时已见过的顶层窗口：只有“首次见到”的窗口才可能是切换模式新开的，
@@ -2091,25 +1281,19 @@ namespace AgentHub
         }
 
         // 一个都没扫到（客户端还没装、装在非常规位置、或者三个都没启动）时的出厂三条：
-        // 只有进程名 + 默认输入框比例，不写任何路径。点标签会提示选一次程序，之后就能自己认。
+        // 只有进程名，不写任何路径。点标签会提示选一次程序，之后就能自己认。
         public static List<AgentCfg> Defaults()
         {
-            string[,] d = {
-                { "Doubao",    "Doubao",    "0.50", "0.905" },
-                { "Trae CN",   "Trae CN",   "0.36", "0.915" },
-                { "WorkBuddy", "WorkBuddy", "0.61", "0.84"  }
-            };
+            string[] d = { "Doubao", "Trae CN", "WorkBuddy" };
             List<AgentCfg> res = new List<AgentCfg>();
-            for (int i = 0; i < d.GetLength(0); i++)
+            for (int i = 0; i < d.Length; i++)
             {
                 AgentCfg a = new AgentCfg();
-                a.name = d[i, 0];
+                a.name = d[i];
                 a.exe = "";
-                a.procName = d[i, 1];
+                a.procName = d[i];
                 a.cls = "Chrome_WidgetWin_1";
                 a.knownCls.Add("Chrome_WidgetWin_1");
-                a.boxX = double.Parse(d[i, 2], System.Globalization.CultureInfo.InvariantCulture);
-                a.boxY = double.Parse(d[i, 3], System.Globalization.CultureInfo.InvariantCulture);
                 res.Add(a);
             }
             return res;
@@ -2291,12 +1475,10 @@ namespace AgentHub
         public event EventHandler<int> TabClick;
         public event EventHandler<int> TabRight;
         public event EventHandler GearClick;
-        public event EventHandler CoopClick;
 
-        Font fBold, fNorm, fBadge;
+        Font fBold, fNorm;
         int hover = -1;
-        // 添加 Agent 统一放在设置弹层；协同作为核心能力使用独立的文字入口
-        Rectangle rGear, rCoop;
+        Rectangle rGear;
         List<Rectangle> rects = new List<Rectangle>();
 
         public TabBar()
@@ -2309,7 +1491,6 @@ namespace AgentHub
             S = s;
             fBold = new Font("Microsoft YaHei UI", 10f * S, FontStyle.Bold);
             fNorm = new Font("Microsoft YaHei UI", 10f * S, FontStyle.Regular);
-            fBadge = new Font("Microsoft YaHei UI", 7.5f * S, FontStyle.Bold);
         }
 
         int Px(int v) { return (int)Math.Round(v * S); }
@@ -2331,19 +1512,16 @@ namespace AgentHub
         {
             rects.Clear();
             rGear = new Rectangle(Width - Px(50), Px(9), Px(32), Px(32));
-            rCoop = new Rectangle(rGear.Left - Px(74), Px(9), Px(64), Px(32));
-            int avail = rCoop.Left - Px(8) - Px(12);
+            int avail = rGear.Left - Px(8) - Px(12);
             int x = Px(12);
             int n = Items.Count;
             if (n == 0) return;
-            int[] wText = new int[n];
             int[] wTab = new int[n];
             int total = 0;
             for (int i = 0; i < n; i++)
             {
                 int tw = TextRenderer.MeasureText(Items[i].Cfg.name, fBold).Width;
-                wText[i] = tw;
-                wTab[i] = Px(10) + Px(18) + Px(7) + tw + Px(10) + Px(12) + Px(10) + Px(4);
+                wTab[i] = Px(10) + Px(18) + Px(7) + tw + Px(10) + Px(6) + Px(10) + Px(4);
                 total += wTab[i] + Px(6);
             }
             float k = 1f;
@@ -2391,28 +1569,14 @@ namespace AgentHub
                 if (a.IconBmp != null)
                     g.DrawImage(a.IconBmp, new Rectangle(ix, r.Y + (r.Height - Px(18)) / 2, Px(18), Px(18)));
                 int tx = ix + Px(18) + Px(7);
-                int textW = r.Right - Px(10) - Px(12) - Px(10) - tx;
+                int textW = r.Right - Px(10) - Px(6) - Px(10) - tx;
                 if (textW < 10) textW = 10;
                 Rectangle tr = new Rectangle(tx, r.Y, textW, r.Height);
                 TextRenderer.DrawText(g, a.Cfg.name, act ? fBold : fNorm, tr,
                     act ? Color.FromArgb(31, 35, 41) : Color.FromArgb(78, 89, 105),
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
 
-                if (a.Unread > 0)
-                {
-                    // 未读消息角标（红色胶囊），压在原来的状态点位置
-                    string cnt = a.Unread > 99 ? "99+" : a.Unread.ToString();
-                    int tw = TextRenderer.MeasureText(cnt, fBadge).Width;
-                    int bw = Math.Max(Px(16), tw + Px(9));
-                    int bh = Px(15);
-                    Rectangle br = new Rectangle(r.Right - Px(8) - bw, r.Y + (r.Height - bh) / 2, bw, bh);
-                    using (GraphicsPath p = Round(br, bh / 2))
-                    using (SolidBrush b = new SolidBrush(Color.FromArgb(229, 72, 77)))
-                        g.FillPath(b, p);
-                    TextRenderer.DrawText(g, cnt, fBadge, br, Color.White,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                }
-                else
+                // 状态圆点：在线绿、启动中橙、离线灰
                 {
                     Color dot = Color.FromArgb(192, 196, 204);
                     if (a.Status == 1) dot = Color.FromArgb(43, 164, 113);
@@ -2423,22 +1587,10 @@ namespace AgentHub
                 }
             }
 
-            // 协同使用明确的文字入口；齿轮仍只负责程序设置
-            DrawCoop(g, rCoop);
             DrawGhost(g, rGear);
 
             using (Pen pen = new Pen(Color.FromArgb(232, 234, 238)))
                 g.DrawLine(pen, 0, Height - 1, Width, Height - 1);
-        }
-
-        void DrawCoop(Graphics g, Rectangle r)
-        {
-            bool hv = r.Contains(PointToClient(Cursor.Position));
-            using (GraphicsPath p = Round(r, Px(8)))
-            using (SolidBrush b = new SolidBrush(hv ? Color.FromArgb(226, 235, 253) : Color.FromArgb(237, 242, 252)))
-                g.FillPath(b, p);
-            TextRenderer.DrawText(g, "协同", fNorm, r, Color.FromArgb(55, 100, 210),
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         }
 
         void DrawGhost(Graphics g, Rectangle r)
@@ -2463,7 +1615,7 @@ namespace AgentHub
             for (int i = 0; i < rects.Count; i++)
                 if (rects[i].Contains(e.Location)) { nh = i; break; }
             if (nh != hover) { hover = nh; Invalidate(); }
-            Cursor c = (nh >= 0 || rGear.Contains(e.Location) || rCoop.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
+            Cursor c = (nh >= 0 || rGear.Contains(e.Location)) ? Cursors.Hand : Cursors.Default;
             if (Cursor != c) Cursor = c;
         }
 
@@ -2490,318 +1642,7 @@ namespace AgentHub
                 return;
             }
             if (e.Button != MouseButtons.Left) return;
-            if (rCoop.Contains(e.Location) && CoopClick != null) { CoopClick(this, EventArgs.Empty); return; }
             if (rGear.Contains(e.Location) && GearClick != null) GearClick(this, EventArgs.Empty);
-        }
-    }
-
-    // ---------------------------------------------------------------- 协同中心
-    // 全局连接与自动执行集中在这里；标签右键仍只处理当前 Agent 的具体动作
-    class CoopCenterPopup : Form
-    {
-        public delegate void BoolChangedHandler(bool value);
-        public delegate void AgentAutoDeliverHandler(AgentRuntime agent, bool enabled);
-        public delegate void ConnectorHandler(string id);
-        public event BoolChangedHandler CoopChanged;
-        public event BoolChangedHandler AutoDeliverChanged;
-        public event AgentAutoDeliverHandler AgentAutoDeliverChanged;
-        public event ConnectorHandler InstallRequested;
-        public event Action SelfCheckRequested;
-        public event Action OpenBusRequested;
-        public event Action ProjectCenterRequested;
-
-        readonly float S;
-        readonly List<AgentRuntime> agents;
-        readonly Dictionary<string, string> statuses;
-        readonly string[] connectorIds = { "trae", "doubao", "workbuddy" };
-        readonly string[] connectorNames = { "Trae CN", "豆包", "WorkBuddy" };
-        readonly Font fTitle, fText, fStrong, fSmall;
-        readonly Rectangle rCoopCard, rCoopToggle, rAutoCard, rAutoToggle, rSelfCheck, rOpenBus;
-        readonly Rectangle[] connectorButtons = new Rectangle[3];
-        readonly Rectangle[] agentToggles;
-        readonly bool[] connectorHover = new bool[3];
-        bool hoverCoop, hoverAuto, hoverCheck, hoverBus;
-        int hoverAgent = -1;
-
-        public bool CoopEnabled { get; private set; }
-        public bool AutoDeliver { get; private set; }
-
-        public CoopCenterPopup(List<AgentRuntime> current, Dictionary<string, string> connectorStatuses,
-            bool coopEnabled, bool autoDeliver, float scale)
-        {
-            S = scale > 0 ? scale : 1f;
-            agents = new List<AgentRuntime>(current);
-            statuses = connectorStatuses;
-            CoopEnabled = coopEnabled;
-            AutoDeliver = autoDeliver;
-            agentToggles = new Rectangle[agents.Count];
-
-            AutoScaleMode = AutoScaleMode.None;
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = false;
-            ShowIcon = false;
-            TopMost = true;
-            DoubleBuffered = true;
-            BackColor = Color.White;
-
-            fTitle = new Font("Microsoft YaHei UI", 10.5f * 96f / 72f * S, FontStyle.Bold, GraphicsUnit.Pixel);
-            fText = new Font("Microsoft YaHei UI", 9f * 96f / 72f * S, FontStyle.Regular, GraphicsUnit.Pixel);
-            fStrong = new Font("Microsoft YaHei UI", 9f * 96f / 72f * S, FontStyle.Bold, GraphicsUnit.Pixel);
-            fSmall = new Font("Microsoft YaHei UI", 7.5f * 96f / 72f * S, FontStyle.Regular, GraphicsUnit.Pixel);
-
-            rCoopCard = Rect(16, 104, 348, 54);
-            rCoopToggle = Rect(310, 121, 38, 20);
-            rAutoCard = Rect(16, 166, 348, 54);
-            rAutoToggle = Rect(310, 183, 38, 20);
-            for (int i = 0; i < connectorButtons.Length; i++) connectorButtons[i] = Rect(310, 252 + i * 38, 54, 26);
-            for (int i = 0; i < agentToggles.Length; i++) agentToggles[i] = Rect(310, 400 + i * 32, 38, 20);
-            int buttonY = 404 + Math.Max(1, agents.Count) * 32;
-            rSelfCheck = Rect(16, buttonY, 164, 34);
-            rOpenBus = Rect(188, buttonY, 176, 34);
-            ClientSize = new Size(Px(380), Px(buttonY + 50));
-        }
-
-        int Px(int v) { return (int)Math.Round(v * S); }
-        Rectangle Rect(int x, int y, int w, int h) { return new Rectangle(Px(x), Px(y), Px(w), Px(h)); }
-
-        static GraphicsPath Round(Rectangle r, int radius)
-        {
-            GraphicsPath p = new GraphicsPath();
-            int d = radius * 2;
-            if (d <= 0) { p.AddRectangle(r); return p; }
-            p.AddArc(r.X, r.Y, d, d, 180, 90);
-            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
-        }
-
-        void UpdateRegion()
-        {
-            using (GraphicsPath path = Round(new Rectangle(0, 0, Width, Height), Px(12)))
-            {
-                Region old = Region;
-                Region = new Region(path);
-                if (old != null) old.Dispose();
-            }
-        }
-
-        public void ShowAt(Point anchor)
-        {
-            Rectangle area = Screen.FromPoint(anchor).WorkingArea;
-            Location = new Point(Math.Max(area.Left, Math.Min(anchor.X - Width + Px(16), area.Right - Width)),
-                Math.Max(area.Top, Math.Min(anchor.Y, area.Bottom - Height)));
-        }
-
-        protected override void OnShown(EventArgs e) { base.OnShown(e); UpdateRegion(); }
-        protected override void OnSizeChanged(EventArgs e) { base.OnSizeChanged(e); UpdateRegion(); }
-        protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Close(); }
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            base.OnKeyDown(e);
-            if (e.KeyCode == Keys.Escape) { e.Handled = true; Close(); }
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.White);
-            Color ink = Color.FromArgb(31, 38, 51);
-            Color secondary = Color.FromArgb(105, 113, 128);
-            Color blue = Color.FromArgb(55, 100, 210);
-
-            TextRenderer.DrawText(g, "协同中心", fTitle, Rect(18, 14, 180, 26), ink,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "消息、连接器与自动执行", fSmall, Rect(18, 42, 240, 18), secondary,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "协同", fStrong, Rect(18, 68, 76, 26), blue,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, "能力", fText, Rect(104, 68, 76, 26), Color.FromArgb(170, 176, 186),
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            Rectangle rProjectsTab = Rect(190, 68, 92, 26);
-            TextRenderer.DrawText(g, "项目与流程", fText, rProjectsTab, Color.FromArgb(105, 113, 128),
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            using (SolidBrush b = new SolidBrush(blue)) g.FillRectangle(b, Px(38), Px(94), Px(36), Px(2));
-
-            DrawSwitchCard(g, rCoopCard, rCoopToggle, hoverCoop, CoopEnabled,
-                "启用多 Agent 协同", "关闭后停止消息扫描和自动投递");
-            DrawSwitchCard(g, rAutoCard, rAutoToggle, hoverAuto, AutoDeliver,
-                "允许自动粘贴并回车", "关闭后仅保留收件箱和未读角标");
-
-            DrawSectionTitle(g, "客户端连接器", 228);
-            for (int i = 0; i < connectorIds.Length; i++)
-            {
-                int y = 248 + i * 38;
-                string status = statuses[connectorIds[i]];
-                bool ok = status.IndexOf("已", StringComparison.Ordinal) >= 0;
-                bool bad = status.IndexOf("异常", StringComparison.Ordinal) >= 0 || status.IndexOf("修复", StringComparison.Ordinal) >= 0;
-                TextRenderer.DrawText(g, connectorNames[i], fStrong, Rect(18, y, 84, 34), ink,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                TextRenderer.DrawText(g, status, fSmall, Rect(104, y, 198, 34),
-                    ok ? Color.FromArgb(43, 145, 103) : bad ? Color.FromArgb(202, 74, 83) : secondary,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                DrawSmallButton(g, connectorButtons[i], ok ? "修复" : "配置", connectorHover[i], false);
-            }
-
-            DrawSectionTitle(g, "逐 Agent 自动投递", 370);
-            if (agents.Count == 0)
-                TextRenderer.DrawText(g, "还没有 Agent，请先在设置中添加", fSmall, Rect(18, 394, 320, 28), secondary,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            for (int i = 0; i < agents.Count; i++)
-            {
-                int y = 394 + i * 32;
-                TextRenderer.DrawText(g, agents[i].Cfg.name, fText, Rect(20, y, 170, 28), ink,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-                TextRenderer.DrawText(g, agents[i].Cfg.autoDeliver ? "允许" : "已关闭", fSmall, Rect(196, y, 100, 28), secondary,
-                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                DrawToggle(g, agentToggles[i], agents[i].Cfg.autoDeliver, hoverAgent == i);
-            }
-
-            using (Pen pen = new Pen(Color.FromArgb(237, 239, 243)))
-                g.DrawLine(pen, Px(16), rSelfCheck.Top - Px(10), Px(364), rSelfCheck.Top - Px(10));
-            DrawSmallButton(g, rSelfCheck, "协同自检", hoverCheck, true);
-            DrawSmallButton(g, rOpenBus, "打开总线目录", hoverBus, true);
-        }
-
-        void DrawSectionTitle(Graphics g, string text, int y)
-        {
-            TextRenderer.DrawText(g, text, fSmall, Rect(18, y, 240, 18), Color.FromArgb(120, 128, 142),
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        }
-
-        void DrawSwitchCard(Graphics g, Rectangle card, Rectangle toggle, bool hover, bool on, string title, string subtitle)
-        {
-            using (GraphicsPath path = Round(card, Px(9)))
-            using (SolidBrush brush = new SolidBrush(hover ? Color.FromArgb(240, 244, 252) : Color.FromArgb(247, 248, 250)))
-                g.FillPath(brush, path);
-            TextRenderer.DrawText(g, title, fStrong, new Rectangle(card.X + Px(14), card.Y + Px(7), Px(260), Px(20)),
-                Color.FromArgb(42, 49, 61), TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            TextRenderer.DrawText(g, subtitle, fSmall, new Rectangle(card.X + Px(14), card.Y + Px(29), Px(280), Px(17)),
-                Color.FromArgb(112, 120, 134), TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            DrawToggle(g, toggle, on, hover);
-        }
-
-        void DrawToggle(Graphics g, Rectangle r, bool on, bool hover)
-        {
-            Color back = on ? Color.FromArgb(55, 100, 210) : Color.FromArgb(194, 200, 210);
-            if (hover) back = ControlPaint.Light(back, 0.08f);
-            using (GraphicsPath path = Round(r, r.Height / 2))
-            using (SolidBrush brush = new SolidBrush(back)) g.FillPath(brush, path);
-            int size = r.Height - Px(6);
-            int x = on ? r.Right - size - Px(3) : r.Left + Px(3);
-            using (SolidBrush knob = new SolidBrush(Color.White))
-                g.FillEllipse(knob, x, r.Top + Px(3), size, size);
-        }
-
-        void DrawSmallButton(Graphics g, Rectangle r, string text, bool hover, bool filled)
-        {
-            using (GraphicsPath path = Round(r, Px(7)))
-            using (SolidBrush brush = new SolidBrush(filled || hover ? Color.FromArgb(237, 242, 252) : Color.FromArgb(247, 248, 250)))
-                g.FillPath(brush, path);
-            TextRenderer.DrawText(g, text, fSmall, r, Color.FromArgb(65, 91, 155),
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-        }
-
-        protected override void OnMouseMove(MouseEventArgs e)
-        {
-            base.OnMouseMove(e);
-            bool changed = false;
-            bool v = rCoopCard.Contains(e.Location);
-            if (v != hoverCoop) { hoverCoop = v; changed = true; }
-            v = rAutoCard.Contains(e.Location);
-            if (v != hoverAuto) { hoverAuto = v; changed = true; }
-            v = rSelfCheck.Contains(e.Location);
-            if (v != hoverCheck) { hoverCheck = v; changed = true; }
-            v = rOpenBus.Contains(e.Location);
-            if (v != hoverBus) { hoverBus = v; changed = true; }
-            for (int i = 0; i < connectorButtons.Length; i++)
-            {
-                v = connectorButtons[i].Contains(e.Location);
-                if (v != connectorHover[i]) { connectorHover[i] = v; changed = true; }
-            }
-            int agent = -1;
-            for (int i = 0; i < agentToggles.Length; i++)
-                if (agentToggles[i].Contains(e.Location)) { agent = i; break; }
-            if (agent != hoverAgent) { hoverAgent = agent; changed = true; }
-            Cursor = hoverCoop || hoverAuto || hoverCheck || hoverBus || agent >= 0 || Array.IndexOf(connectorHover, true) >= 0
-                ? Cursors.Hand : Cursors.Default;
-            if (changed) Invalidate();
-        }
-
-        protected override void OnMouseLeave(EventArgs e)
-        {
-            base.OnMouseLeave(e);
-            hoverCoop = hoverAuto = hoverCheck = hoverBus = false;
-            for (int i = 0; i < connectorHover.Length; i++) connectorHover[i] = false;
-            hoverAgent = -1;
-            Cursor = Cursors.Default;
-            Invalidate();
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
-            if (rCoopCard.Contains(e.Location))
-            {
-                CoopEnabled = !CoopEnabled;
-                if (CoopChanged != null) CoopChanged(CoopEnabled);
-                Invalidate();
-                return;
-            }
-            if (rAutoCard.Contains(e.Location))
-            {
-                AutoDeliver = !AutoDeliver;
-                if (AutoDeliverChanged != null) AutoDeliverChanged(AutoDeliver);
-                Invalidate();
-                return;
-            }
-            if (Rect(190, 68, 92, 26).Contains(e.Location))
-            {
-                Close();
-                if (ProjectCenterRequested != null) ProjectCenterRequested();
-                return;
-            }
-            for (int i = 0; i < agentToggles.Length; i++)
-                if (agentToggles[i].Contains(e.Location))
-                {
-                    bool on = !agents[i].Cfg.autoDeliver;
-                    if (AgentAutoDeliverChanged != null) AgentAutoDeliverChanged(agents[i], on);
-                    Invalidate();
-                    return;
-                }
-            for (int i = 0; i < connectorButtons.Length; i++)
-                if (connectorButtons[i].Contains(e.Location))
-                {
-                    string id = connectorIds[i];
-                    Close();
-                    if (InstallRequested != null) InstallRequested(id);
-                    return;
-                }
-            if (rSelfCheck.Contains(e.Location))
-            {
-                Close();
-                if (SelfCheckRequested != null) SelfCheckRequested();
-                return;
-            }
-            if (rOpenBus.Contains(e.Location))
-            {
-                Close();
-                if (OpenBusRequested != null) OpenBusRequested();
-            }
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                fTitle.Dispose(); fText.Dispose(); fStrong.Dispose(); fSmall.Dispose();
-            }
-            base.Dispose(disposing);
         }
     }
 
@@ -3865,7 +2706,7 @@ namespace AgentHub
     }
 
     // ---------------------------------------------------------------- 主窗体
-    class MainForm : Form
+    partial class MainForm : Form
     {
         float S = 1f;
         TabBar bar;
@@ -3876,11 +2717,9 @@ namespace AgentHub
         List<AgentRuntime> rt = new List<AgentRuntime>();
         AgentRuntime active;
         string cfgPath;
-        DateTime lastBusScan = DateTime.MinValue;
         DateTime lastAutoBind = DateTime.MinValue;
+        DateTime lastExeScan = DateTime.MinValue;
         DateTime lastAliveScan = DateTime.MinValue;
-        WorkflowEngine workflowEngine;
-        readonly List<WorkflowLoadIssue> workflowIssues = new List<WorkflowLoadIssue>();
 
         int Px(int v) { return (int)Math.Round(v * S); }
 
@@ -3891,9 +2730,6 @@ namespace AgentHub
 
             cfgPath = ResolveCfgPath();
             cfg = LoadCfg();
-            Bus.Init(Path.GetDirectoryName(cfgPath));
-            Bus.WriteAgentRegistry(cfg.agents);
-            Bus.WriteProjectCatalog(cfg.projects);
             if (cfg.agents.Count == 0)
             {
                 cfg.agents = Discovery.Seed();
@@ -3901,7 +2737,6 @@ namespace AgentHub
                 if (cfg.agents.Count == 0) cfg.agents = Discovery.Defaults();
                 else Discovery.AddRunningMissing(cfg.agents);
                 SaveCfg();
-                Bus.WriteAgentRegistry(cfg.agents);
             }
 
             Text = "AgentHub · 多 Agent 工作台";
@@ -3931,7 +2766,6 @@ namespace AgentHub
             bar.TabClick += OnTabClick;
             bar.TabRight += OnTabRight;
             bar.GearClick += OnGearClick;
-            bar.CoopClick += OnCoopClick;
             Controls.Add(bar);
 
             LayoutChrome();
@@ -3950,160 +2784,6 @@ namespace AgentHub
             {
                 if (active != null && !active.Detached) Sync(active);
             };
-            StartWorkflowEngine();
-        }
-
-        void StartWorkflowEngine()
-        {
-            WorkflowEngineHost host = new WorkflowEngineHost();
-            host.Projects = cfg.projects;
-            host.DataDirectory = AppPaths.DataDir;
-            host.Log = PasteLog;
-            host.SendAiStep = CreateWorkflowMessage;
-            host.FindMessage = FindWorkflowMessage;
-            host.FindResult = FindWorkflowResult;
-            host.SetMessageState = SetWorkflowMessageState;
-            host.CancelMessage = CancelWorkflowMessage;
-            host.RequeueMessage = RequeueWorkflowMessage;
-            workflowEngine = new WorkflowEngine(host);
-            workflowIssues.AddRange(workflowEngine.Reload());
-            workflowEngine.Start();
-        }
-
-        string CreateWorkflowMessage(WorkflowStep step, WorkflowRun run, string prompt)
-        {
-            string client = ProjectManager.NormalizeClient(step.ai.client);
-            string agentId = Bus.IdOf(client);
-            if (agentId.Length == 0) throw new Exception("无法识别 AI 客户端：" + step.ai.client);
-            MessageContext context = new MessageContext();
-            context.projectId = run.Step(step.id).projectId;
-            context.workflowId = run.workflowId;
-            context.runId = run.id;
-            context.stepId = step.id;
-            context.correlationId = run.id + ":" + step.id;
-            string err = "";
-            BusMsg m = Bus.Send("workflow", agentId, "task", step.name, prompt,
-                new List<string>(), "", context, true, out err);
-            if (m == null) throw new Exception(err);
-            return m.id;
-        }
-
-        BusMessageSnapshot FindWorkflowMessage(string messageId, string agentId)
-        {
-            // messageId 全局唯一，优先按 ID 精确查找，避免把项目 ID 误当成 Agent bus ID。
-            BusMsg m = Bus.FindMessageById(messageId);
-            if (m == null)
-            {
-                string id = Bus.IdOf(agentId);
-                if (id.Length == 0) return null;
-                List<BusMsg> messages = Bus.Read(id, false);
-                for (int i = 0; i < messages.Count; i++)
-                    if (messages[i].id == messageId) { m = messages[i]; break; }
-            }
-            if (m == null) return null;
-            BusMessageSnapshot s = new BusMessageSnapshot();
-            s.Id = m.id; s.State = m.state; s.DeliveryState = m.delivery_state;
-            s.DeliveryError = m.delivery_error; s.ProjectId = m.project_id;
-            s.RunId = m.run_id; s.StepId = m.step_id; s.ResultBody = m.body;
-            s.DeliveredAt = m.delivered_at ?? "";
-            s.TaskUpdatedAt = m.task_updated_at ?? "";
-            return s;
-        }
-
-        // 查找某个 AI 步骤通过 reply_to 产生的结果消息。只接受 run/step 完全匹配的结果，
-        // 不能仅凭同一项目或同一 Agent 就把正文当作当前步骤结果。
-        BusMessageSnapshot FindWorkflowResult(string runId, string stepId, string replyTo)
-        {
-            List<BusMsg> results = Bus.FindWorkflowReplies(runId, stepId, replyTo);
-            if (results.Count == 0) return null;
-            BusMsg m = results[results.Count - 1];
-            BusMessageSnapshot s = new BusMessageSnapshot();
-            s.Id = m.id; s.State = m.state; s.DeliveryState = m.delivery_state;
-            s.ProjectId = m.project_id; s.RunId = m.run_id; s.StepId = m.step_id;
-            s.ResultBody = m.body; s.DeliveredAt = m.delivered_at ?? "";
-            return s;
-        }
-
-        bool SetWorkflowMessageState(string messageId, string state)
-        {
-            try
-            {
-                BusMsg m = Bus.FindMessageById(messageId);
-                return m != null && Bus.Mark(m, state);
-            }
-            catch (Exception ex)
-            {
-                PasteLog("set workflow message state failed: " + ex.Message);
-                return false;
-            }
-        }
-
-        string CancelWorkflowMessage(string messageId)
-        {
-            string error;
-            Bus.CancelUndelivered(messageId, out error);
-            return error;
-        }
-
-        bool RequeueWorkflowMessage(string messageId)
-        {
-            try
-            {
-                BusMsg m = Bus.FindMessageById(messageId);
-                if (m == null || m.delivery_state == "submitted") return false;
-                bool saved = Bus.UpdateDelivery(m, "pending", "用户在流程中心继续等待，重新检查路由", false);
-                if (saved) seenIds.Remove(messageId);
-                return saved;
-            }
-            catch (Exception ex)
-            {
-                PasteLog("requeue workflow message failed: " + ex.Message);
-                return false;
-            }
-        }
-
-        string CheckProjectDeletion(string projectId)
-        {
-            try
-            {
-                if (workflowEngine != null)
-                {
-                    List<WorkflowDefinition> definitions = workflowEngine.Definitions();
-                    for (int i = 0; i < definitions.Count; i++)
-                    {
-                        WorkflowDefinition wf = definitions[i];
-                        bool uses = wf.project_id == projectId;
-                        for (int k = 0; k < wf.steps.Count; k++)
-                            if (wf.steps[k].projectId == projectId) uses = true;
-                        if (uses) return "流程「" + wf.name + "」仍引用该项目，请先修改或停用对应 YAML。";
-                    }
-                    List<WorkflowRun> runs = workflowEngine.RecentRuns(200);
-                    for (int i = 0; i < runs.Count; i++)
-                    {
-                        WorkflowRun run = runs[i];
-                        if (run.projectId != projectId) continue;
-                        if (run.state == "running" || run.state == "queued" || run.state == "waiting_input" ||
-                            run.state == "cancelling" || run.state == "interrupted" || run.state == "blocked")
-                            return "Run " + run.id + " 尚未终结或需要人工处理，请先取消/完成后再删除项目。";
-                    }
-                }
-                for (int i = 0; i < rt.Count; i++)
-                {
-                    string agentId = Bus.IdOfCfg(rt[i].Cfg);
-                    if (agentId.Length == 0) continue;
-                    List<BusMsg> messages = Bus.Read(agentId, false);
-                    for (int k = 0; k < messages.Count; k++)
-                    {
-                        BusMsg m = messages[k];
-                        if (m.project_id != projectId) continue;
-                        // 已回车但尚未 done/failed 的任务同样依赖该项目，不能因 delivery_state=submitted 而放行删除。
-                        if (DeliveryQueuePolicy.IsOpen(m.state) || m.delivery_state == "blocked" || m.delivery_state == "pending")
-                            return "消息 " + m.id + " 仍未完成或未投递，请先处理、取消或改派后再删除项目。";
-                    }
-                }
-                return "";
-            }
-            catch (Exception ex) { return "删除前检查失败，已阻止删除：" + ex.Message; }
         }
 
         void LayoutChrome()
@@ -4117,7 +2797,6 @@ namespace AgentHub
         // ------------------------------------------------ 配置读写
         string ResolveCfgPath()
         {
-            // 与 MCP 的可写目录回退规则保持一致；AGENTHUB_BUS 只覆盖消息目录，不强行改配置位置
             return Path.Combine(AppPaths.DataDir, "agents.json");
         }
 
@@ -4135,46 +2814,6 @@ namespace AgentHub
                         if (c.agents == null) c.agents = new List<AgentCfg>();
                         if (c.win == null) c.win = new WinState();
                         if (c.ownedProcesses == null) c.ownedProcesses = new List<OwnedProcessCfg>();
-                        if (c.projects == null) c.projects = new List<ProjectCfg>();
-                        if (c.windowBindings == null) c.windowBindings = new List<WindowBindingCfg>();
-                        foreach (ProjectCfg p in c.projects)
-                        {
-                            if (p == null) continue;
-                            if (p.name == null) p.name = "";
-                            if (p.rootPath == null) p.rootPath = "";
-                            if (p.id == null) p.id = "";
-                        }
-                        foreach (WindowBindingCfg b in c.windowBindings)
-                        {
-                            if (b == null) continue;
-                            if (b.agentConfigId == null) b.agentConfigId = "";
-                            if (b.clientType == null) b.clientType = "";
-                            if (b.processPath == null) b.processPath = "";
-                            if (b.windowTitle == null) b.windowTitle = "";
-                            if (b.projectId == null) b.projectId = "";
-                        }
-
-                        // JavaScriptSerializer 无法区分“旧配置没有 autoDeliver 字段”和“显式 false”，
-                        // 所以单独读原始 JSON 的属性存在性，只给旧条目补 true，尊重用户已经做出的关闭选择。
-                        HashSet<int> legacyAuto = new HashSet<int>();
-                        try
-                        {
-                            Dictionary<string, object> root = js.DeserializeObject(txt) as Dictionary<string, object>;
-                            object agentsObj;
-                            object[] rawAgents = root != null && root.TryGetValue("agents", out agentsObj)
-                                ? agentsObj as object[] : null;
-                            if (rawAgents != null)
-                            {
-                                for (int i = 0; i < rawAgents.Length && i < c.agents.Count; i++)
-                                {
-                                    Dictionary<string, object> raw = rawAgents[i] as Dictionary<string, object>;
-                                    if (raw != null && !raw.ContainsKey("autoDeliver")) legacyAuto.Add(i);
-                                }
-                            }
-                        }
-                        catch { }
-
-                        bool changed = false;
                         for (int i = 0; i < c.agents.Count; i++)
                         {
                             AgentCfg a = c.agents[i];
@@ -4184,20 +2823,6 @@ namespace AgentHub
                             if (a.name == null) a.name = "";
                             if (a.procName == null) a.procName = "";
                             if (a.exe == null) a.exe = "";
-                            if (a.busId == null) a.busId = "";
-                            if (a.busId.Length == 0)
-                            {
-                                a.busId = Bus.IdOfCfg(a);
-                                changed = true;
-                            }
-                            if (legacyAuto.Contains(i)) { a.autoDeliver = true; changed = true; }
-                            if (a.boxX < 0 || a.boxY < 0) BoxDefault(a);
-                        }
-                        // 只在确有迁移时立即写回，避免每次启动都重写用户配置
-                        if (changed)
-                        {
-                            try { File.WriteAllText(cfgPath, js.Serialize(c), Encoding.UTF8); }
-                            catch { }
                         }
                         return c;
                     }
@@ -4207,13 +2832,28 @@ namespace AgentHub
             return new AppConfig();
         }
 
-        // 输入框位置默认值：按客户端名给（都是从真机上量出来的，UIA 只用来首次确认）
-        void BoxDefault(AgentCfg a)
+        // 同目录临时文件 + File.Replace 原子写入，保证宿主退出时不会留下只写了一半的配置
+        void AtomicWriteText(string path, string text)
         {
-            string low = ((a.exe == null ? "" : a.exe) + " " + (a.name == null ? "" : a.name)).ToLower();
-            if (low.IndexOf("workbuddy") >= 0) { a.boxX = 0.61; a.boxY = 0.84; }
-            else if (low.IndexOf("trae") >= 0) { a.boxX = 0.36; a.boxY = 0.915; }
-            else { a.boxX = 0.50; a.boxY = 0.905; }
+            string dir = Path.GetDirectoryName(path);
+            Directory.CreateDirectory(dir);
+            string tmp = Path.Combine(dir, ".tmp-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (FileStream fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (StreamWriter sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(text);
+                    sw.Flush();
+                    fs.Flush(true);
+                }
+                if (File.Exists(path)) File.Replace(tmp, path, null);
+                else File.Move(tmp, path);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
         }
 
         void SaveCfg()
@@ -4231,11 +2871,7 @@ namespace AgentHub
                     cfg.win.h = Bounds.Height;
                 }
                 JavaScriptSerializer js = new JavaScriptSerializer();
-                // 配置包含项目绑定证据，和消息一样原子替换，避免宿主退出时留下半截 JSON
-                Bus.AtomicWriteText(cfgPath, js.Serialize(cfg), true);
-                // 标签新增/删除/改名后同步总线注册表；只包含稳定身份，不包含账号路径
-                Bus.WriteAgentRegistry(cfg.agents);
-                Bus.WriteProjectCatalog(cfg.projects);
+                AtomicWriteText(cfgPath, js.Serialize(cfg));
             }
             catch { }
         }
@@ -4252,8 +2888,7 @@ namespace AgentHub
                 if (a.Cfg.knownCls == null) a.Cfg.knownCls = new List<string>();
                 if (a.Cfg.cls != null && a.Cfg.cls.Length > 0 && !a.Cfg.knownCls.Contains(a.Cfg.cls))
                     a.Cfg.knownCls.Add(a.Cfg.cls);
-                // 首次运行自动扫出来的条目只有 name/exe，没有进程名和输入框比例：
-                // 这里补齐，否则新机器上 boxX/boxY 是 -1，投递会点不到输入框
+                // 首次运行自动扫出来的条目只有 name/exe，没有进程名：这里补齐
                 if (a.Cfg.cls == null) a.Cfg.cls = "";
                 if (a.Cfg.procName == null || a.Cfg.procName.Length == 0)
                 {
@@ -4262,7 +2897,6 @@ namespace AgentHub
                     catch { }
                     if (pn.Length > 0) a.Cfg.procName = pn;
                 }
-                if (a.Cfg.boxX < 0 || a.Cfg.boxY < 0) BoxDefault(a.Cfg);
                 a.IconBmp = LoadIcon(a.Cfg.exe);
                 // 带独立档案目录的条目，重启后只认自己启动的进程，不去抢别的账号实例的窗口
                 a.OwnPidOnly = ProfileDirOf(a.Cfg).Length > 0;
@@ -4413,26 +3047,6 @@ namespace AgentHub
                     break;
                 }
             }
-            // 测试开关：AGENTHUB_COOPTEST=目标标签名[:paste] → 启动后直接走一次「把剪贴板内容发给目标」
-            // 用来在没有可靠鼠标定位的环境里验证总线写入、角标和粘贴链路（正常启动不会触发）
-            string cts = Environment.GetEnvironmentVariable("AGENTHUB_COOPTEST");
-            if (cts != null && cts.Length > 0)
-            {
-                bool doPaste = cts.EndsWith(":paste", StringComparison.OrdinalIgnoreCase);
-                string tname = doPaste ? cts.Substring(0, cts.Length - 6) : cts;
-                System.Windows.Forms.Timer coopT = new System.Windows.Forms.Timer();
-                coopT.Interval = 4000;
-                coopT.Tick += delegate
-                {
-                    coopT.Stop();
-                    coopT.Dispose();
-                    AgentRuntime target = null;
-                    for (int i = 0; i < rt.Count; i++)
-                        if (string.Equals(rt[i].Cfg.name, tname, StringComparison.OrdinalIgnoreCase)) { target = rt[i]; break; }
-                    if (target != null) CoopTestSend(target, doPaste);
-                };
-                coopT.Start();
-            }
             // 测试开关：AGENTHUB_MENUTEST=标签名 → 启动后自动在该标签上弹出右键菜单（用来验证菜单不会被秒销毁）
             string mt = Environment.GetEnvironmentVariable("AGENTHUB_MENUTEST");
             if (mt != null && mt.Length > 0)
@@ -4464,6 +3078,7 @@ namespace AgentHub
         {
             Graphics g = e.Graphics;
             g.Clear(Color.White);
+            Rectangle area = content.ClientRectangle;
             if (rt.Count == 0)
             {
                 string t1 = "还没有 Agent";
@@ -4471,9 +3086,9 @@ namespace AgentHub
                 using (Font f1 = new Font("Microsoft YaHei UI", 13f * S, FontStyle.Bold))
                 using (Font f2 = new Font("Microsoft YaHei UI", 9.5f * S))
                 {
-                    Rectangle r1 = new Rectangle(0, content.Height / 2 - Px(40), content.Width, Px(40));
+                    Rectangle r1 = new Rectangle(area.X, area.Y + area.Height / 2 - Px(40), area.Width, Px(40));
                     TextRenderer.DrawText(g, t1, f1, r1, Color.FromArgb(31, 35, 41), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-                    Rectangle r2 = new Rectangle(0, content.Height / 2, content.Width, Px(30));
+                    Rectangle r2 = new Rectangle(area.X, area.Y + area.Height / 2, area.Width, Px(30));
                     TextRenderer.DrawText(g, t2, f2, r2, Color.FromArgb(140, 148, 160), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 }
                 return;
@@ -4482,7 +3097,7 @@ namespace AgentHub
             {
                 using (Font f1 = new Font("Microsoft YaHei UI", 11f * S))
                 {
-                    Rectangle r1 = new Rectangle(0, 0, content.Width, content.Height);
+                    Rectangle r1 = area;
                     TextRenderer.DrawText(g, "正在启动 " + active.Cfg.name + " …", f1, r1,
                         Color.FromArgb(120, 130, 145), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 }
@@ -4492,7 +3107,7 @@ namespace AgentHub
             {
                 using (Font f1 = new Font("Microsoft YaHei UI", 9.5f * S))
                 {
-                    Rectangle r1 = new Rectangle(0, 0, content.Width, content.Height);
+                    Rectangle r1 = area;
                     TextRenderer.DrawText(g, "窗口已关闭，点一下标签页重新打开", f1, r1,
                         Color.FromArgb(140, 148, 160), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 }
@@ -4503,10 +3118,10 @@ namespace AgentHub
                 using (Font f1 = new Font("Microsoft YaHei UI", 12f * S, FontStyle.Bold))
                 using (Font f2 = new Font("Microsoft YaHei UI", 9.5f * S))
                 {
-                    Rectangle r1 = new Rectangle(0, content.Height / 2 - Px(38), content.Width, Px(34));
+                    Rectangle r1 = new Rectangle(area.X, area.Y + area.Height / 2 - Px(38), area.Width, Px(34));
                     TextRenderer.DrawText(g, active.Cfg.name, f1, r1, Color.FromArgb(31, 35, 41),
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-                    Rectangle r2 = new Rectangle(0, content.Height / 2 + Px(2), content.Width, Px(28));
+                    Rectangle r2 = new Rectangle(area.X, area.Y + area.Height / 2 + Px(2), area.Width, Px(28));
                     TextRenderer.DrawText(g, "点一下上面这个标签，就把它的界面接到这里来", f2, r2,
                         Color.FromArgb(140, 148, 160), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                 }
@@ -4539,8 +3154,6 @@ namespace AgentHub
                 return;
             }
             WinInfo w = FindWin(a, true);
-            PasteLog("tabclick " + a.Cfg.name + " hwnd=" + a.Hwnd + " found=" +
-                (w == null ? "null" : (w.H.ToString() + " vis=" + N.IsWindowVisible(w.H) + " title=" + w.Title)));
             if (w != null)
             {
                 Bind(a, w);
@@ -4666,101 +3279,6 @@ namespace AgentHub
             m.Items.Add(accM);
             m.Items.Add(new ToolStripSeparator());
 
-            // 协同：把任务/结论在三个应用之间传（走本地总线，不碰对方的登录态）
-            ToolStripMenuItem coop = new ToolStripMenuItem("协同");
-            coop.Tag = "\uE8F2";
-            coop.Enabled = cfg.coopEnabled;
-            ToolStripMenuItem sendM = new ToolStripMenuItem("把剪贴板内容发给");
-            for (int i = 0; i < rt.Count; i++)
-            {
-                AgentRuntime target = rt[i];
-                if (target == a) continue;
-                ToolStripMenuItem ti = new ToolStripMenuItem(Bus.NameOf(Bus.IdOfCfg(target.Cfg)));
-                ti.Tag = "\uE724";
-                ti.Click += delegate { SendClipboardTo(target, a); };
-                sendM.DropDownItems.Add(ti);
-            }
-            if (sendM.DropDownItems.Count == 0)
-            {
-                ToolStripMenuItem none = new ToolStripMenuItem("（没有其他应用）");
-                none.Enabled = false;
-                sendM.DropDownItems.Add(none);
-            }
-            coop.DropDownItems.Add(sendM);
-
-            string selfId = Bus.IdOfCfg(a.Cfg);
-            ToolStripMenuItem inb = new ToolStripMenuItem("我的收件箱（" + Bus.Unread(selfId) + " 条未读）");
-            ToolStripMenuItem pasteIt = new ToolStripMenuItem("粘到当前输入框");
-            pasteIt.Tag = "\uE77F";
-            pasteIt.Click += delegate { PasteLatestTo(a); };
-            inb.DropDownItems.Add(pasteIt);
-            ToolStripMenuItem copyIt = new ToolStripMenuItem("复制到剪贴板");
-            copyIt.Tag = "\uE8C8";
-            copyIt.Click += delegate
-            {
-                BusMsg bm = Bus.LatestUnread(selfId);
-                if (bm == null) { MessageBox.Show(this, "收件箱里没有未读消息。", "协同"); return; }
-                try { Clipboard.SetText(bm.body); } catch { }
-            };
-            inb.DropDownItems.Add(copyIt);
-            inb.DropDownItems.Add(new ToolStripSeparator());
-            ToolStripMenuItem markAll = new ToolStripMenuItem("全部标记为已读");
-            markAll.Click += delegate
-            {
-                List<BusMsg> l = Bus.Read(selfId, true);
-                for (int k = 0; k < l.Count; k++) Bus.Mark(l[k], "read");
-                RefreshUnread();
-            };
-            inb.DropDownItems.Add(markAll);
-            ToolStripMenuItem openIn = new ToolStripMenuItem("打开收件箱目录");
-            openIn.Tag = "\uE8B7";
-            openIn.Click += delegate { Bus.Open(selfId); };
-            inb.DropDownItems.Add(openIn);
-            coop.DropDownItems.Add(inb);
-
-            // 自动投递：新消息一到就直接送到对方输入框并回车，人不在也能被自己的 agent 接走
-            ToolStripMenuItem autoM = new ToolStripMenuItem("自动投递当前 Agent（" + (a.Cfg.autoDeliver ? "已开" : "已关") + "）");
-            autoM.Tag = "\uE7BA";
-            autoM.Click += delegate
-            {
-                a.Cfg.autoDeliver = !a.Cfg.autoDeliver;
-                SaveCfg();
-                MessageBox.Show(this,
-                    a.Cfg.autoDeliver
-                        ? "已允许自动投递到 " + a.Cfg.name + "。\r\n还需要协同总开关和自动投递总开关都打开，才会真正执行。"
-                        : "已关闭 " + a.Cfg.name + " 的自动投递。\r\n消息仍保留在收件箱，可以人工处理。",
-                    "协同");
-            };
-            coop.DropDownItems.Add(autoM);
-            ToolStripMenuItem deliverNow = new ToolStripMenuItem("现在投递最新一条（含回车）");
-            deliverNow.Tag = "\uE724";
-            deliverNow.Click += delegate { PasteLatestTo(a, true); };
-            coop.DropDownItems.Add(deliverNow);
-
-            coop.DropDownItems.Add(new ToolStripSeparator());
-            ToolStripMenuItem calib = new ToolStripMenuItem(IsTrae(a)
-                ? "校准当前 Trae 聊天输入框…"
-                : "校准输入框（把鼠标放到它的输入框上）…");
-            calib.Tag = "\uE9D9";
-            calib.Click += delegate { CalibrateBox(a); };
-            coop.DropDownItems.Add(calib);
-            ToolStripMenuItem selfChk = new ToolStripMenuItem("协同自检…");
-            selfChk.Tag = "\uE9D5";
-            selfChk.Click += delegate { CoopSelfCheck(); };
-            coop.DropDownItems.Add(selfChk);
-
-            // 测试开关：AGENTHUB_MENUDUMP=1 → 把「协同」子菜单条目写进 menu-dump.log，便于无人值守核对
-            if (Environment.GetEnvironmentVariable("AGENTHUB_MENUDUMP") == "1")
-            {
-                StringBuilder dm = new StringBuilder("menu " + a.Cfg.name + ":");
-                for (int mi = 0; mi < coop.DropDownItems.Count; mi++)
-                    dm.Append("\r\n  - " + coop.DropDownItems[mi].Text);
-                try { File.AppendAllText(Path.Combine(Path.GetDirectoryName(cfgPath), "menu-dump.log"), dm.ToString() + "\r\n"); }
-                catch { }
-            }
-
-            m.Items.Add(coop);
-            m.Items.Add(new ToolStripSeparator());
 
             // WorkBuddy 专用：换号后把原账号的会话按本地副本搬回新账号（只做加法，不覆盖）
             string exeName = ProcOf(a.Cfg).ToLower();
@@ -4912,1295 +3430,6 @@ namespace AgentHub
             m.Show(pos);
         }
 
-        // ------------------------------------------------ 协同（总线）
-        // ---- 自动投递：新消息到了不等人在，直接把它送进对方的输入框并回车
-        // 省 token 的两条规矩：note（闲聊/通知）不唤醒；同一个 agent 60 秒内只唤醒一次，多条合并成一条
-        bool delivering = false;
-        HashSet<string> baselined = new HashSet<string>();
-        HashSet<string> seenIds = new HashSet<string>();
-        Dictionary<string, DateTime> lastDeliverAt = new Dictionary<string, DateTime>();
-        // 同一 busId 的多个账号标签共享邮箱；记录本轮选中的标签，失败重试也沿用它
-        Dictionary<string, AgentRuntime> deliverTargets = new Dictionary<string, AgentRuntime>();
-        const int DeliverCooldownSec = 60;
-
-        // ---- 本地失败重投：只有粘贴校验或回车明确失败才进入这里。
-        // 已经成功回车的任务不根据远端 state 重投，避免 Trae 执行时间较长时重复干活。
-        class PendingDeliver
-        {
-            public List<string> ids = new List<string>();
-            public int attempt;
-            public string agentId = "";
-            public string projectId = "";
-            public long hwnd;
-        }
-        Dictionary<string, PendingDeliver> pending = new Dictionary<string, PendingDeliver>();
-        const int DeliverMaxRetry = 2;
-
-        void RefreshUnread()
-        {
-            if (!Bus.Ready) return;
-            bool changed = false;
-            if (!cfg.coopEnabled)
-            {
-                // 总开关关闭后不读总线；仅清理界面上的旧角标，消息文件保持不动
-                for (int i = 0; i < rt.Count; i++)
-                    if (rt[i].Unread != 0) { rt[i].Unread = 0; changed = true; }
-                if (changed) bar.Invalidate();
-                return;
-            }
-            for (int i = 0; i < rt.Count; i++)
-            {
-                int n = Bus.Unread(Bus.IdOfCfg(rt[i].Cfg));
-                if (n != rt[i].Unread) { rt[i].Unread = n; changed = true; }
-            }
-            if (changed) bar.Invalidate();
-            if (cfg.autoDeliver && !delivering) AutoDeliverPass();
-        }
-
-        // 找到拥有指定 HWND 的运行时对象。一个客户端配置可托管多个窗口，不能按当前 active 猜测。
-        AgentRuntime RuntimeForHwnd(long hwnd)
-        {
-            for (int i = 0; i < rt.Count; i++)
-            {
-                AgentRuntime a = rt[i];
-                if (a.Hwnd.ToInt64() == hwnd) return a;
-                for (int k = 0; k < a.Docks.Count; k++)
-                    if (a.Docks[k].H.ToInt64() == hwnd) return a;
-            }
-            return null;
-        }
-
-        // 项目路由的唯一入口。存在任何项目时都禁止旧版“当前窗口/第一个同类型窗口”兜底。
-        ProjectResolveResult ChooseProjectTarget(string client, string projectId)
-        {
-            return ProjectManager.ResolveTarget(cfg.projects, cfg.windowBindings, client, projectId,
-                new HostProjectWindowProvider());
-        }
-
-        // 为兼容旧的手动重试代码保留签名，但自动投递不再允许无项目回退。
-        AgentRuntime ChooseDeliverTarget(string id, bool requireEnabled)
-        {
-            if (cfg.projects != null && cfg.projects.Count > 0) return null;
-            List<AgentRuntime> candidates = new List<AgentRuntime>();
-            for (int i = 0; i < rt.Count; i++)
-            {
-                AgentRuntime a = rt[i];
-                if (Bus.IdOfCfg(a.Cfg) != id) continue;
-                if (requireEnabled && !a.Cfg.autoDeliver) continue;
-                if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd)) continue;
-                candidates.Add(a);
-            }
-            if (candidates.Count == 0) return null;
-            if (active != null && candidates.Contains(active) && (!requireEnabled || active.Cfg.autoDeliver))
-                return active;
-            AgentRuntime last;
-            if (deliverTargets.TryGetValue(id, out last) && candidates.Contains(last) &&
-                (!requireEnabled || last.Cfg.autoDeliver)) return last;
-            for (int i = 0; i < candidates.Count; i++)
-                if (candidates[i].Cfg.autoDeliver) return candidates[i];
-            return requireEnabled ? null : candidates[0];
-        }
-
-        // 读取同一邮箱全部消息用于忙碌判断；不能只读 new，否则 read/working 会被误认为已释放。
-        List<BusMsg> ReadQueueSnapshot(string id)
-        {
-            return Bus.Read(id, false);
-        }
-
-        bool IsProjectIsolationEnabled()
-        {
-            return cfg.projects != null && cfg.projects.Count > 0;
-        }
-
-        void MarkBlocked(BusMsg m, string code, string error)
-        {
-            if (m == null || m.delivery_state == "submitted") return;
-            string prefix = code + ":";
-            // 排队和冷却不是人工阻塞：保持 pending，下一轮或前序任务完成后可以自动继续。
-            bool waiting = code == "waiting_previous_task" || code == "cooldown";
-            string deliveryState = waiting ? "pending" : "blocked";
-            if (m.delivery_state != deliveryState || m.delivery_error == null ||
-                !m.delivery_error.StartsWith(prefix, StringComparison.Ordinal))
-                Bus.UpdateDelivery(m, deliveryState, code + ": " + error, false);
-        }
-
-        void AutoDeliverPass()
-        {
-            if (!Bus.Ready || !cfg.coopEnabled || !cfg.autoDeliver || rt.Count == 0) return;
-            HashSet<string> scanned = new HashSet<string>();
-            bool isolation = IsProjectIsolationEnabled();
-            for (int i = 0; i < rt.Count; i++)
-            {
-                string id = Bus.IdOfCfg(rt[i].Cfg);
-                if (id.Length == 0 || !scanned.Add(id)) continue;
-                List<BusMsg> all = ReadQueueSnapshot(id);
-                List<BusMsg> unread = new List<BusMsg>();
-                for (int k = 0; k < all.Count; k++)
-                {
-                    BusMsg candidate = all[k];
-                    bool isWorkflow = candidate.workflow_id.Length > 0 || candidate.run_id.Length > 0;
-                    // 普通消息只投递 new；工作流消息若在回车前已被标记 read/working，
-                    // 仍需根据 delivery_state 判断。已 submitted 的消息在下方被硬性排除。
-                    if (candidate.state == "new" ||
-                        (isWorkflow && candidate.delivery_state != "submitted" &&
-                         !DeliveryQueuePolicy.IsTerminal(candidate.state)))
-                        unread.Add(candidate);
-                }
-                if (!baselined.Contains(id))
-                {
-                    // 第一次见到只记基线：宿主刚启动时别把历史未读一口气全塞进去。
-                    // 新协议中已 submitted 的消息即使重启也永远不会再次进入候选。
-                    baselined.Add(id);
-                    for (int k = 0; k < unread.Count; k++)
-                    {
-                        // 工作流消息有明确 run/step，重启后必须继续路由，不能被普通历史消息基线吞掉。
-                        if (unread[k].workflow_id.Length == 0 && unread[k].run_id.Length == 0)
-                            seenIds.Add(unread[k].id);
-                    }
-                    PasteLog("baseline " + id + "=" + unread.Count);
-                    continue;
-                }
-
-                for (int k = 0; k < unread.Count; k++)
-                {
-                    BusMsg m = unread[k];
-                    if (m.delivery_state == "submitted") { seenIds.Add(m.id); continue; }
-                    bool workflowMessage = m.workflow_id.Length > 0 || m.run_id.Length > 0;
-                    // 工作流消息由 Run.messageId 跟踪；重启后即使已读过或首次建基线，也必须继续路由。
-                    if (seenIds.Contains(m.id) && m.delivery_state != "blocked" && !workflowMessage) continue;
-                    if (m.type == "note")
-                    {
-                        seenIds.Add(m.id);
-                        if (m.project_id.Length > 0)
-                        {
-                            ProjectResolveResult nr = ChooseProjectTarget(id, m.project_id);
-                            if (!nr.Ok) MarkBlocked(m, nr.Code, nr.Error);
-                        }
-                        continue;
-                    }
-
-                    if (isolation && m.project_id.Length == 0)
-                    {
-                        MarkBlocked(m, "project_missing", "未分配项目；请在协同中心明确指定项目，禁止猜测目录或改投当前窗口");
-                        continue;
-                    }
-
-                    AgentRuntime a = null;
-                    ProjectResolveResult route = null;
-                    string routeKey = id;
-                    if (isolation)
-                    {
-                        route = ChooseProjectTarget(id, m.project_id);
-                        routeKey = DeliveryQueuePolicy.Key(id, m.project_id);
-                        if (!route.Ok)
-                        {
-                            MarkBlocked(m, route.Code, route.Error);
-                            continue;
-                        }
-                        if (route.Project != null && route.Project.deliveryPaused)
-                        {
-                            MarkBlocked(m, "project_paused", "项目队列已暂停；请在项目与窗口界面明确恢复");
-                            continue;
-                        }
-                        a = RuntimeForHwnd(route.Binding.hwnd);
-                        if (a == null && !string.IsNullOrEmpty(route.Binding.agentConfigId))
-                        {
-                            // 允许绑定“尚未接入 Dock”的可见窗口；只按明确的 agentConfigId 找运行时。
-                            for (int rIndex = 0; rIndex < rt.Count; rIndex++)
-                                if (rt[rIndex].Cfg.id == route.Binding.agentConfigId) { a = rt[rIndex]; break; }
-                        }
-                        if (a == null && rt.Count > 0 && string.IsNullOrEmpty(route.Binding.agentConfigId))
-                        {
-                            for (int rIndex = 0; rIndex < rt.Count; rIndex++)
-                                if (Bus.IdOfCfg(rt[rIndex].Cfg) == id) { a = rt[rIndex]; break; }
-                        }
-                        if (a == null)
-                        {
-                            MarkBlocked(m, "runtime_missing", "目标窗口所属 Agent 配置不存在，请重新绑定");
-                            continue;
-                        }
-                        if (!a.Cfg.autoDeliver)
-                        {
-                            MarkBlocked(m, "auto_deliver_disabled", "该窗口所属 Agent 已关闭自动投递");
-                            continue;
-                        }
-                        if (a.Hwnd.ToInt64() != route.Binding.hwnd)
-                        {
-                            IntPtr targetHwnd = new IntPtr(route.Binding.hwnd);
-                            DockWin targetDock = a.Find(targetHwnd);
-                            if (targetDock == null) targetDock = a.Add(targetHwnd);
-                            // 只切换到已经通过证据校验的绑定 HWND，不重新枚举或猜测其他窗口。
-                            a.Hwnd = targetDock.H;
-                            uint targetPid = 0;
-                            N.GetWindowThreadProcessId(targetDock.H, out targetPid);
-                            a.Pid = (int)targetPid;
-                            bar.ActiveIndex = rt.IndexOf(a);
-                        }
-                    }
-                    else
-                    {
-                        a = ChooseDeliverTarget(id, true);
-                        if (a == null) { MarkBlocked(m, "target_unbound", "没有可用的同类型 Agent 窗口"); continue; }
-                    }
-
-                    if (IsTrae(a) && !TraeDeliveryReady(a, false))
-                    {
-                        MarkBlocked(m, "calibration_required", "目标 Trae 窗口尚未校准输入框");
-                        a.BlockedDeliveryIds.Add(m.id);
-                        continue;
-                    }
-
-                    if (isolation && DeliveryQueuePolicy.HasRunningTask(ConvertQueue(all), m.project_id, m.id))
-                    {
-                        MarkBlocked(m, "waiting_previous_task", "同项目前一任务尚未 done/failed，按顺序排队，不插入当前输入框");
-                        continue;
-                    }
-
-                    DateTime last = lastDeliverAt.ContainsKey(routeKey) ? lastDeliverAt[routeKey] : DateTime.MinValue;
-                    bool workflowStep = m.workflow_id.Length > 0 || m.run_id.Length > 0;
-                    if (!workflowStep && (DateTime.Now - last).TotalSeconds < DeliverCooldownSec)
-                    {
-                        MarkBlocked(m, "cooldown", "普通通知处于 60 秒冷却，稍后合并投递");
-                        continue;
-                    }
-
-                    // 工作流步骤绝不合并，避免丢失 run/step 与消息 ID 的一一关联。
-                    List<BusMsg> batch = new List<BusMsg>();
-                    batch.Add(m);
-                    if (!workflowStep)
-                    {
-                        for (int j = k + 1; j < unread.Count && batch.Count < 8; j++)
-                        {
-                            BusMsg other = unread[j];
-                            if (other.state != "new" || other.type == "note") continue;
-                            if (other.delivery_state == "submitted" || seenIds.Contains(other.id)) continue;
-                            if (other.project_id != m.project_id ||
-                                other.workflow_id.Length > 0 || other.run_id.Length > 0) continue;
-                            batch.Add(other);
-                        }
-                    }
-
-                    for (int j = 0; j < batch.Count; j++)
-                    {
-                        seenIds.Add(batch[j].id);
-                        if (batch[j].delivery_attempts == 0)
-                            Bus.UpdateDelivery(batch[j], "pending", "", true);
-                    }
-                    lastDeliverAt[routeKey] = DateTime.Now;
-                    deliverTargets[routeKey] = a;
-                    DeliverBatch(a, batch, false, routeKey);
-                    return; // 一轮只操作一个前台窗口
-                }
-            }
-        }
-
-        List<QueueTask> ConvertQueue(List<BusMsg> messages)
-        {
-            List<QueueTask> list = new List<QueueTask>();
-            for (int i = 0; i < messages.Count; i++)
-            {
-                BusMsg m = messages[i];
-                QueueTask q = new QueueTask();
-                q.Id = m.id;
-                q.ProjectId = m.project_id;
-                q.Type = m.type;
-                q.State = m.state;
-                q.DeliveryState = m.delivery_state;
-                list.Add(q);
-            }
-            return list;
-        }
-
-        // 每轮总线扫描只重试本地明确失败的消息；项目消息始终沿原 HWND/项目路由。
-        void CheckPendingDeliver()
-        {
-            if (pending.Count == 0 || delivering) return;
-            foreach (string queueKey in new List<string>(pending.Keys))
-            {
-                PendingDeliver p = pending[queueKey];
-                List<BusMsg> still = new List<BusMsg>();
-                List<BusMsg> all = Bus.Read(p.agentId, false);
-                for (int k = 0; k < all.Count; k++)
-                {
-                    BusMsg m = all[k];
-                    if (!p.ids.Contains(m.id)) continue;
-                    if (m.delivery_state == "submitted" || DeliveryQueuePolicy.IsTerminal(m.state)) continue;
-                    still.Add(m);
-                }
-                if (still.Count == 0)
-                {
-                    pending.Remove(queueKey);
-                    continue;
-                }
-                if (p.attempt >= DeliverMaxRetry)
-                {
-                    foreach (BusMsg m in still)
-                        MarkBlocked(m, "retry_exhausted", "本地投递重试次数已用尽，请检查窗口后手动继续");
-                    pending.Remove(queueKey);
-                    continue;
-                }
-
-                AgentRuntime a = null;
-                if (IsProjectIsolationEnabled() && p.projectId.Length > 0)
-                {
-                    ProjectResolveResult route = ChooseProjectTarget(p.agentId, p.projectId);
-                    if (!route.Ok)
-                    {
-                        foreach (BusMsg m in still) MarkBlocked(m, route.Code, route.Error);
-                        pending.Remove(queueKey);
-                        continue;
-                    }
-                    a = RuntimeForHwnd(route.Binding.hwnd);
-                    if (a == null) continue;
-                    if (a.Hwnd.ToInt64() != route.Binding.hwnd)
-                    {
-                        DockWin dock = a.Find(new IntPtr(route.Binding.hwnd));
-                        if (dock == null) continue;
-                        a.Hwnd = dock.H;
-                        uint retryPid = 0;
-                        N.GetWindowThreadProcessId(dock.H, out retryPid);
-                        a.Pid = (int)retryPid;
-                    }
-                }
-                else
-                {
-                    a = ChooseDeliverTarget(p.agentId, false);
-                    AgentRuntime preferred;
-                    if (deliverTargets.TryGetValue(queueKey, out preferred) && preferred != null && rt.Contains(preferred))
-                        a = preferred;
-                }
-                if (a == null) continue;
-                p.attempt++;
-                foreach (BusMsg m in still) Bus.UpdateDelivery(m, "pending", "本地明确失败后的第 " + p.attempt + " 次重试", true);
-                PasteLog("local retry " + queueKey + " attempt=" + p.attempt + " still=" + still.Count);
-                lastDeliverAt[queueKey] = DateTime.Now;
-                DeliverBatch(a, still, true, queueKey);
-                return;
-            }
-        }
-
-        string QueueKeyOf(AgentRuntime a, List<BusMsg> list)
-        {
-            string client = Bus.IdOfCfg(a.Cfg);
-            if (list != null && list.Count > 0 && IsProjectIsolationEnabled())
-                return DeliveryQueuePolicy.Key(client, list[0].project_id);
-            return client;
-        }
-
-        void DeliverBatch(AgentRuntime a, List<BusMsg> list, bool retry, string queueKey = null)
-        {
-            if (a == null || list == null || list.Count == 0) return;
-            string selfId = Bus.IdOfCfg(a.Cfg);
-            delivering = true;
-            try
-            {
-                string head = retry ? "【AgentHub 总线·重投】这条此前已投递过，若你已处理请直接标记，不要重复干活。\r\n" : "";
-                string txt;
-                if (list.Count == 1)
-                {
-                    BusMsg m = list[0];
-                    txt = head + "【AgentHub 总线】来自 " + Bus.NameOf(m.from) + " 的消息（id " + m.id + "，" + m.type + "）\r\n"
-                        + "主题：" + m.subject + "\r\n"
-                        + "正文：\r\n" + (m.body == null ? "" : m.body)
-                        + "\r\n\r\n处理完请执行：AgentHubMcp.exe --cli mark --agent " + selfId + " --id " + m.id + " --state done";
-                }
-                else
-                {
-                    System.Text.StringBuilder sb = new System.Text.StringBuilder();
-                    sb.Append(head + "【AgentHub 总线】你有 " + list.Count + " 条未读（合并成这一条）：\r\n\r\n");
-                    for (int k = 0; k < list.Count; k++)
-                    {
-                        BusMsg m = list[k];
-                        string body = m.body == null ? "" : m.body.Replace("\r", " ").Replace("\n", " ");
-                        if (body.Length > 160) body = body.Substring(0, 160) + "…";
-                        sb.Append((k + 1) + ") " + Bus.NameOf(m.from) + " | " + m.type + " | " + m.id + "\r\n"
-                            + "   主题：" + m.subject + "\r\n"
-                            + "   正文：" + body + "\r\n");
-                    }
-                    sb.Append("\r\n每条处理完各标一次：AgentHubMcp.exe --cli mark --agent " + selfId + " --id <上面的 id> --state done");
-                    txt = sb.ToString();
-                }
-                bool ok = DeliverPaste(a, txt);
-                if (ok)
-                {
-                    // 回车已明确发出即结束本地投递；远端任务执行多久都不触发重复消息。
-                    // 逐条持久化 submitted，宿主重启后也不会再次进入候选。
-                    for (int k = 0; k < list.Count; k++)
-                    {
-                        Bus.UpdateDelivery(list[k], "submitted", "", false);
-                        a.BlockedDeliveryIds.Remove(list[k].id);
-                    }
-                    pending.Remove(QueueKeyOf(a, list));
-                    return;
-                }
-                if (!TraeDeliveryReady(a, false))
-                {
-                    // 未校准不是可盲目重试的点击失败：保留这些 id，校准成功后再重新排队
-                    pending.Remove(QueueKeyOf(a, list));
-                    for (int k = 0; k < list.Count; k++)
-                    {
-                        a.BlockedDeliveryIds.Add(list[k].id);
-                        MarkBlocked(list[k], "calibration_required", "目标窗口未确认输入框");
-                    }
-                    PasteLog("delivery blocked until Trae calibration -> " + selfId);
-                    return;
-                }
-                for (int k = 0; k < list.Count; k++)
-                    Bus.UpdateDelivery(list[k], "pending", "本地粘贴或回车校验失败，等待有限重试", false);
-                PendingDeliver p = new PendingDeliver();
-                // CheckPendingDeliver 已在调用前递增次数；这里必须保留，否则重试上限永远停在 0
-                queueKey = queueKey ?? QueueKeyOf(a, list);
-                p.attempt = pending.ContainsKey(queueKey) ? pending[queueKey].attempt : 0;
-                p.agentId = selfId;
-                p.projectId = list[0].project_id;
-                p.hwnd = a.Hwnd.ToInt64();
-                for (int k = 0; k < list.Count; k++) p.ids.Add(list[k].id);
-                pending[queueKey] = p;
-            }
-            catch (Exception ex)
-            {
-                PasteLog("deliver fail -> " + selfId + " " + ex.GetType().Name + " " + ex.Message);
-                for (int k = 0; k < list.Count; k++)
-                    Bus.UpdateDelivery(list[k], "pending", ex.GetType().Name + ": " + ex.Message, false);
-            }
-            finally { delivering = false; }
-        }
-
-        // ---- 输入框校准：让用户把鼠标放到对方输入框上，记下窗口内相对位置 ----
-        // 换机器、换分辨率、客户端改版后，不用改 JSON，校准一次就行
-        void CalibrateBox(AgentRuntime a)
-        {
-            if (a == null) return;
-            bool testMode = Environment.GetEnvironmentVariable("AGENTHUB_CALTEST") == "1";
-            Action<string> Say = delegate(string s)
-            {
-                PasteLog("calibrate " + a.Cfg.name + " " + s);
-                if (!testMode) MessageBox.Show(this, s, "校准输入框");
-            };
-            ResolveExe(a.Cfg);
-            if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd))
-            {
-                WinInfo w0 = FindWin(a, true);
-                if (w0 == null)
-                {
-                    Say("还没接上窗口。先点它的标签让它出来（或「刷新绑定」），再回来校准。");
-                    return;
-                }
-                Bind(a, w0);
-            }
-            if (active != a)
-            {
-                AgentRuntime old = active;
-                active = a;
-                bar.ActiveIndex = rt.IndexOf(a);
-                bar.Invalidate();
-                if (old != null) HideWindow(old);
-            }
-            a.Detached = false;
-            ShowWindow_(a);
-            N.AllowSetForegroundWindow(-1);
-            N.SetForegroundWindow(a.Hwnd);
-            Application.DoEvents();
-            System.Threading.Thread.Sleep(400);
-
-            if (!testMode)
-            {
-                MessageBox.Show(this,
-                    "接下来：把鼠标移到 " + a.Cfg.name + " 的输入框（平时打字那一块）中心，\r\n然后别点、别动鼠标，也别切窗口。\r\n\r\n点「确定」后有 3 秒倒计时，到点自动记录位置。",
-                    "校准输入框", MessageBoxButtons.OK, MessageBoxIcon.Information);
-
-                DateTime t0 = DateTime.Now;
-                while ((DateTime.Now - t0).TotalSeconds < 3)
-                {
-                    Application.DoEvents();
-                    System.Threading.Thread.Sleep(50);
-                }
-            }
-
-            Point p = Cursor.Position;
-            N.RECT r = new N.RECT();
-            if (!N.GetWindowRect(a.Hwnd, out r) || r.Right <= r.Left || r.Bottom <= r.Top)
-            {
-                Say("没取到窗口位置。先「刷新绑定」再校准一次。");
-                return;
-            }
-            if (p.X < r.Left || p.X > r.Right || p.Y < r.Top || p.Y > r.Bottom)
-            {
-                Say("鼠标不在窗口里。窗口范围：" + r.Left + "," + r.Top + " → " + r.Right + "," + r.Bottom + "（再来一次，别移窗口）");
-                return;
-            }
-
-            double rx = (double)(p.X - r.Left) / (r.Right - r.Left);
-            double ry = (double)(p.Y - r.Top) / (r.Bottom - r.Top);
-            a.Cfg.boxX = Math.Round(rx, 4);
-            a.Cfg.boxY = Math.Round(ry, 4);
-            clickMemo.Remove(ClickMemoKey(a));
-            if (IsTrae(a))
-            {
-                // 校准绑定当前 hwnd，重启或切换窗口后不会误用旧窗口的确认结果
-                a.CalibratedDock = a.Find(a.Hwnd);
-                a.CalibratedBoxX = a.Cfg.boxX;
-                a.CalibratedBoxY = a.Cfg.boxY;
-                string id = Bus.IdOfCfg(a.Cfg);
-                // 仅重新排队“因未校准而阻断”的消息，已经成功投递的历史消息不会重发
-                foreach (string blockedId in a.BlockedDeliveryIds) seenIds.Remove(blockedId);
-                a.BlockedDeliveryIds.Clear();
-                pending.Remove(id);
-                lastDeliverAt.Remove(id);
-            }
-            SaveCfg();
-            PasteLog("calibrate " + a.Cfg.name + " hwnd=" + a.Hwnd + " box=" + a.Cfg.boxX.ToString("0.###") + "/" + a.Cfg.boxY.ToString("0.###"));
-            if (!testMode)
-            {
-                bool trae = IsTrae(a);
-                string scope = trae
-                    ? "\r\n（仅对当前 Trae 窗口有效；切换窗口或重启宿主后需重新校准）"
-                    : "\r\n（窗口内相对位置，换分辨率不用重校）";
-                string next = trae ? "下次只投递到这个已确认的位置，不会向其他区域试探。"
-                    : "下次投递会先点这里，点不准还会自动往上换档。";
-                MessageBox.Show(this,
-                    "已记录：" + a.Cfg.name + "\r\n输入框 = " + a.Cfg.boxX.ToString("0.###") + " / " + a.Cfg.boxY.ToString("0.###")
-                    + scope + "\r\n\r\n" + next,
-                    "校准输入框");
-            }
-        }
-
-        // ---- 协同自检：把「能不能协同」的每一环都说清楚，省得猜 ----
-        void CoopSelfCheck()
-        {
-            System.Text.StringBuilder sb = new System.Text.StringBuilder();
-            sb.AppendLine("总线目录：" + (Bus.Ready ? Bus.Root : "不可用（检查 bus 目录是否有写权限）"));
-            sb.AppendLine("协同总开关：" + (cfg.coopEnabled ? "已开" : "已关（不会扫描消息）"));
-            sb.AppendLine("自动投递总开关：" + (cfg.autoDeliver ? "已开" : "已关（只保留消息和角标）"));
-            sb.AppendLine();
-
-            for (int i = 0; i < rt.Count; i++)
-            {
-                AgentRuntime a = rt[i];
-                ResolveExe(a.Cfg);
-                string pn = ProcOf(a.Cfg);
-                bool proc = false;
-                int cnt = 0;
-                try { Process[] ps = pn.Length > 0 ? Process.GetProcessesByName(pn) : null; if (ps != null) { cnt = ps.Length; proc = cnt > 0; } } catch { }
-                bool bound = a.Hwnd != IntPtr.Zero && N.IsWindow(a.Hwnd);
-                if (!bound) bound = FindWin(a, true) != null;
-
-                sb.AppendLine("• " + a.Cfg.name + "（" + (pn.Length > 0 ? pn : "进程名没配") + "）");
-                sb.AppendLine("   自动投递：" + (a.Cfg.autoDeliver ? "允许" : "已对此 Agent 关闭"));
-                sb.AppendLine("   进程：" + (proc ? "在跑（" + cnt + " 个）" : "没找到 → 先把它打开"));
-                sb.AppendLine("   窗口：" + (bound ? "能找到" : "找不到 → 点「刷新绑定」，或右键「打开所在目录」手动启动"));
-                bool ready = TraeDeliveryReady(a, false);
-                sb.AppendLine("   输入框：" + (IsTrae(a)
-                    ? (ready ? "当前窗口已校准，允许自动投递" : "当前窗口未确认 → 自动投递已锁定，请校准聊天输入框")
-                    : a.Cfg.boxX.ToString("0.###") + " / " + a.Cfg.boxY.ToString("0.###") +
-                        (a.Cfg.boxX > 0 && a.Cfg.boxY > 0 ? "" : " → 还没校准，右键「校准输入框」")));
-                if (pn.ToLower().IndexOf("workbuddy") >= 0)
-                    sb.AppendLine("   开关：WorkBuddy 要打开「允许完全访问」，否则它跑不了 --cli，回执链路会断");
-                sb.AppendLine();
-            }
-
-            // 自检与协同中心共用同一套状态口径，避免一个显示已装、另一个却报缺失
-            sb.AppendLine("Trae CN：" + ConnectorStatus("trae") + "（修改后需重开 Trae）");
-            sb.AppendLine("豆包：" + ConnectorStatus("doubao"));
-            sb.AppendLine("WorkBuddy：" + ConnectorStatus("workbuddy") + "；客户端还需打开「允许完全访问」");
-
-            PasteLog("selfcheck:\r\n" + sb.ToString());
-            MessageBox.Show(this, sb.ToString(), "协同自检");
-        }
-
-        // 自动投递：点击位置记住上一次成功坐标；粘贴前后优先轻量读取焦点输入框，
-        // 只有确认原本为空且文本已落地时才回车，避免误发草稿或重复粘贴。
-        Dictionary<string, Point> clickMemo = new Dictionary<string, Point>();
-
-        bool DeliverPaste(AgentRuntime a, string text)
-        {
-            // 只恢复调用前能读到的剪贴板；若原来是非文本数据，也尽量整体放回，避免覆盖文件复制等内容
-            string oldText = null;
-            bool hadText = false;
-            IDataObject oldData = null;
-            try
-            {
-                if (Clipboard.ContainsText()) { oldText = Clipboard.GetText(); hadText = true; }
-                else oldData = Clipboard.GetDataObject();
-            }
-            catch { }
-            try { return DeliverPasteCore(a, text); }
-            finally
-            {
-                // 任何提前返回/异常路径都不能让 Ctrl 等修饰键停留在按下状态
-                ReleasePasteModifiers();
-                try
-                {
-                    if (hadText) Clipboard.SetText(oldText ?? "");
-                    else if (oldData != null) Clipboard.SetDataObject(oldData, true);
-                }
-                catch { /* 剪贴板被其他进程占用时不影响主流程 */ }
-            }
-        }
-
-        // SendKeys 在某些桌面/远程输入环境中可能不恢复修饰键；投递前后显式发送 key-up 兜底
-        static void ReleasePasteModifiers()
-        {
-            try
-            {
-                N.keybd_event(0x11, 0, 2, IntPtr.Zero); // Ctrl
-                N.keybd_event(0x10, 0, 2, IntPtr.Zero); // Shift
-                N.keybd_event(0x12, 0, 2, IntPtr.Zero); // Alt
-            }
-            catch { }
-        }
-
-        // 显式 Ctrl+组合键；结束后必须收到 key-up，避免污染后续 Ctrl+V / Enter
-        void PasteCtrlKey(byte vk, int holdMs = 40)
-        {
-            ReleasePasteModifiers();
-            try
-            {
-                N.keybd_event(0x11, 0, 0, IntPtr.Zero);
-                N.keybd_event(vk, 0, 0, IntPtr.Zero);
-                System.Threading.Thread.Sleep(holdMs);
-                N.keybd_event(vk, 0, 2, IntPtr.Zero);
-                System.Threading.Thread.Sleep(30);
-                N.keybd_event(0x11, 0, 2, IntPtr.Zero);
-            }
-            finally { ReleasePasteModifiers(); }
-        }
-
-        void PasteEndKey()
-        {
-            ReleasePasteModifiers();
-            N.keybd_event(0x23, 0, 0, IntPtr.Zero); // End
-            System.Threading.Thread.Sleep(30);
-            N.keybd_event(0x23, 0, 2, IntPtr.Zero);
-            ReleasePasteModifiers();
-        }
-
-        bool TargetForeground(AgentRuntime a)
-        {
-            if (a == null || a.Hwnd == IntPtr.Zero) return false;
-            IntPtr fg = N.GetForegroundWindow();
-            if (fg == a.Hwnd) return true;
-            // 某些 Electron 版本的前台顶层窗口可能是同应用的另一个已绑定窗口
-            return fg != IntPtr.Zero && a.Find(fg) != null;
-        }
-
-        // 清空剪贴板后全选复制，避免把旧剪贴板内容误当成焦点区域里的文字。
-        // false 表示快捷键或剪贴板本身失败，调用方必须中止，不能把空字符串当成“输入框为空”。
-        bool TryReadSelectedText(out string text)
-        {
-            text = "";
-            try
-            {
-                Clipboard.Clear();
-                uint copySeq = N.GetClipboardSequenceNumber();
-                System.Threading.Thread.Sleep(80);
-                PasteCtrlKey(0x41, 100); // Ctrl+A
-                System.Threading.Thread.Sleep(150);
-                PasteCtrlKey(0x43, 100); // Ctrl+C
-                System.Threading.Thread.Sleep(230);
-                // 序列号不变说明复制命令没有更新剪贴板。此时无法区分“输入框为空”和
-                // “Ctrl+C 根本没生效”，必须返回失败让调用方中止，不能把空文本当成空草稿。
-                if (N.GetClipboardSequenceNumber() == copySeq) return false;
-                if (Clipboard.ContainsText()) text = Clipboard.GetText() ?? "";
-                return true;
-            }
-            catch { return false; }
-        }
-
-        bool DeliverPasteCore(AgentRuntime a, string text)
-        {
-            if (a == null) return false;
-            string key = a.Cfg.name;
-            DateTime tp = DateTime.Now;
-            Action<string> S = delegate(string s) { PasteLog("step " + s + " +" + (int)((DateTime.Now - tp).TotalMilliseconds) + "ms"); };
-            if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd))
-            {
-                a.Prune();
-                IntPtr back = a.AliveFallback();
-                if (back != IntPtr.Zero) a.Hwnd = back;
-                else
-                {
-                    WinInfo w = FindWin(a, true);
-                    if (w != null) Bind(a, w);
-                }
-            }
-            if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd))
-            {
-                PasteLog("deliver -> " + key + " 没找到窗口，跳过");
-                return false;
-            }
-            // Trae 必须对当前 Agent 聊天窗口做过校准；默认坐标不代表 IDE 或其他项目可投递
-            if (!TraeDeliveryReady(a, true)) return false;
-            string memoKey = ClickMemoKey(a);
-            S("win");
-            if (active != a)
-            {
-                AgentRuntime old = active;
-                active = a;
-                bar.ActiveIndex = rt.IndexOf(a);
-                bar.Invalidate();
-                if (old != null) HideWindow(old);
-            }
-            a.Detached = false;
-            ShowWindow_(a);
-            N.AllowSetForegroundWindow(-1);
-            // 自动投递常由后台定时器触发，单用 SetForegroundWindow 可能被前台锁拒绝；
-            // 复用窗口接管流程的前台线程附着逻辑，避免“窗口可见但键盘仍发给别的程序”
-            N.ForceForeground(a.Hwnd);
-            Application.DoEvents();
-            System.Threading.Thread.Sleep(400);
-            S("show");
-            if (!TargetForeground(a))
-            {
-                PasteLog("deliver abort -> " + key + " 目标客户端未处于前台，禁止发送按键");
-                return false;
-            }
-
-            // 一次投递内本地探测多个高度（零 token、无副作用）：先按校准点，再依次往上换档。
-            // 每档都"点一下 → 粘贴 → Ctrl+A/Ctrl+C 读回比对"，只有文本真的进了输入框才按回车发送，
-            // 所以点空、点到聊天区都不会把内容发出去。
-            bool trae = IsTrae(a);
-            double baseRx = trae ? a.CalibratedBoxX : (a.Cfg.boxX > 0 ? a.Cfg.boxX : 0.5);
-            double baseRy = trae ? a.CalibratedBoxY : (a.Cfg.boxY > 0 ? a.Cfg.boxY : 0.905);
-            double[] cand = trae
-                ? new double[] { baseRy } // Trae 只点已确认的聊天输入框，不向其他区域试探
-                : new double[] { baseRy, baseRy - 0.14, baseRy - 0.28, baseRy - 0.42 };
-            string want = NormText(text);
-            bool landed = false;
-            Point pt = Point.Empty;
-            for (int ci = 0; ci < cand.Length; ci++)
-            {
-                double ry = Math.Max(0.30, cand[ci]);
-                N.RECT wr = new N.RECT();
-                bool hasRect = N.GetWindowRect(a.Hwnd, out wr) && wr.Right > wr.Left && wr.Bottom > wr.Top;
-                Point expected = Point.Empty;
-                if (hasRect)
-                    expected = new Point(wr.Left + (int)((wr.Right - wr.Left) * baseRx), wr.Top + (int)((wr.Bottom - wr.Top) * ry));
-                // 缓存只在同一 HWND 且窗口位置/大小未变时使用；移动、缩放后必须重新计算
-                if (ci == 0 && clickMemo.ContainsKey(memoKey) && hasRect &&
-                    Math.Abs(clickMemo[memoKey].X - expected.X) <= 2 &&
-                    Math.Abs(clickMemo[memoKey].Y - expected.Y) <= 2)
-                    pt = clickMemo[memoKey];
-                else
-                {
-                    if (hasRect) pt = expected;
-                    else
-                    {
-                        Rectangle cr2 = ContentScreenRect();
-                        pt = new Point(cr2.Left + (int)(cr2.Width * baseRx), cr2.Top + (int)(cr2.Height * ry));
-                    }
-                    if (ci == 0) clickMemo[memoKey] = pt;
-                }
-                S("pt" + ci);
-                PasteClick(pt.X, pt.Y);
-                S("click" + ci);
-                N.ForceForeground(a.Hwnd);
-                System.Threading.Thread.Sleep(220);
-                S("fg" + ci);
-                if (!TargetForeground(a))
-                {
-                    PasteLog("deliver abort -> " + key + " 点击后前台窗口已改变，停止后续按键");
-                    return false;
-                }
-                string existing;
-                bool canReadExisting = TryReadFocusedText(a.Hwnd, out existing);
-                if (!canReadExisting) canReadExisting = TryReadSelectedText(out existing);
-                if (!canReadExisting)
-                {
-                    PasteLog("deliver abort -> " + key + " 无法确认焦点区域是否为空，停止粘贴");
-                    // 回退读回可能已经执行过 Ctrl+A；即使读取失败也要收起选区，避免用户随后输入覆盖草稿
-                    PasteEndKey();
-                    return false;
-                }
-                if (NormText(existing).Length > 0)
-                {
-                    PasteLog("deliver abort -> " + key + " 焦点区域已有内容，可能是草稿或正文；不覆盖、不回车");
-                    PasteEndKey();
-                    return false;
-                }
-                try { Clipboard.SetText(text == null ? "" : text); }
-                catch (Exception ex) { PasteLog("deliver 剪贴板失败 " + ex.Message); return false; }
-                S("clip" + ci);
-                PasteCtrlV();
-                System.Threading.Thread.Sleep(480);
-                S("paste" + ci);
-                // 清空预置文本再读回：否则点空时 Ctrl+C 不改变剪贴板，会把旧文本误判为粘贴成功
-                try { Clipboard.Clear(); }
-                catch (Exception ex) { PasteLog("deliver 清空剪贴板失败 " + ex.Message); return false; }
-                // 落地校验：优先直接读取焦点输入框，避免 Ctrl+C 模拟失效造成误判和重复粘贴；
-                // 读不到时才回退到 Ctrl+A/C 剪贴板读回。
-                try
-                {
-                    string probe = null;
-                    bool hasProbeText = false;
-                    bool readDirect = TryReadFocusedText(a.Hwnd, out probe);
-                    if (readDirect)
-                    {
-                        hasProbeText = NormText(probe).Length > 0;
-                    }
-                    else
-                    {
-                        uint beforeCopy = N.GetClipboardSequenceNumber();
-                        PasteCtrlKey(0x41, 100); // Ctrl+A
-                        System.Threading.Thread.Sleep(150);
-                        PasteCtrlKey(0x43, 100); // Ctrl+C
-                        System.Threading.Thread.Sleep(230);
-                        if (N.GetClipboardSequenceNumber() == beforeCopy)
-                        {
-                            // 粘贴后无法读回校验：必须停止，不能换一个点击位置再粘同一段文本。
-                            PasteLog("deliver abort -> " + key + " 粘贴后复制读回未更新剪贴板，无法确认落地");
-                            PasteEndKey();
-                            return false;
-                        }
-                        try
-                        {
-                            hasProbeText = Clipboard.ContainsText();
-                            if (hasProbeText) probe = Clipboard.GetText();
-                        }
-                        catch { }
-                    }
-                    string got = NormText(probe);
-                    landed = want.Length > 0 && (got == want || (got.Length >= 40 && want.IndexOf(got.Substring(0, 40)) >= 0));
-                    if (!landed)
-                    {
-                        // 读回非空但不是刚投递的文本：可能是用户原有草稿，也可能是焦点在别处。
-                        // 一律不删除、不继续点击其他区域，避免破坏未发送内容。
-                        bool uncertain = hasProbeText && got.Length > 0;
-                        if (uncertain)
-                        {
-                            PasteLog("deliver abort -> " + key + " 读回到非预期文本，可能存在原草稿；不清理、不回车");
-                            PasteEndKey();
-                            return false;
-                        }
-                    }
-                }
-                catch (Exception ex) { PasteLog("deliver verify fail " + ex.Message); return false; }
-                S("verify" + ci);
-                if (landed) { PasteLog("deliver hit -> " + key + " ry=" + ry.ToString("0.###") + " click=" + pt.X + "," + pt.Y); break; }
-                // 只有读回为空才允许换一档；不再对未知编辑区执行 Ctrl+A / Delete
-                PasteLog("deliver miss -> " + key + " ry=" + ry.ToString("0.###") + " click=" + pt.X + "," + pt.Y);
-            }
-            if (!landed)
-            {
-                PasteLog("deliver MISS -> " + key + " 候选位置都未通过输入框校验，本次不发");
-                PasteEndKey();
-                return false;
-            }
-            PasteEndKey();
-            System.Threading.Thread.Sleep(80);
-            // 回车发送与粘贴一样走显式 keybd_event，避免 SendKeys 留下修饰键或受输入法状态影响
-            try { PasteEnter(false); }
-            catch (Exception ex)
-            {
-                PasteLog("deliver enter fail " + ex.Message);
-                return false;
-            }
-            S("enter");
-            System.Threading.Thread.Sleep(400);
-            PasteLog("deliver -> " + key + " click=" + pt.X + "," + pt.Y + " fgpid=" + N.ForegroundPid() + " landed=1");
-            return true;
-        }
-
-        static string NormText(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("\r\n", "\n").Replace("\r", "\n").Replace("\u00a0", " ").Trim();
-        }
-
-        void SendClipboardTo(AgentRuntime target, AgentRuntime self)
-        {
-            if (target == null || !Bus.Ready) return;
-            string txt = "";
-            try { if (Clipboard.ContainsText()) txt = Clipboard.GetText(); }
-            catch { }
-            txt = txt ?? "";
-            if (txt.Trim().Length == 0)
-            {
-                MessageBox.Show(this, "剪贴板里没有文字。先把要发的内容复制一下，再来发。", "协同");
-                return;
-            }
-            string to = Bus.IdOfCfg(target.Cfg);
-            string from = self != null ? Bus.IdOfCfg(self.Cfg)
-                : (active != null ? Bus.IdOfCfg(active.Cfg) : "");
-            string subj = txt.Replace("\r", "").Split('\n')[0];
-            if (subj.Length > 40) subj = subj.Substring(0, 40) + "…";
-            BusMsg m = Bus.Send(from, to, "task", subj, txt, null, "");
-            if (m == null)
-            {
-                MessageBox.Show(this, "写总线失败：\r\n" + (Bus.Root.Length > 0 ? Bus.Root : "（bus 目录不可用）"), "协同");
-                return;
-            }
-            RefreshUnread();
-            if (MessageBox.Show(this,
-                "已写进 " + Bus.NameOf(to) + " 的收件箱（" + target.Unread + " 条未读）。\r\n\r\n" +
-                "现在把这条内容粘到它的输入框吗？粘进去不会自动发送，你检查完自己回车。",
-                "协同", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-            PasteInto(target, txt);
-        }
-
-        // 测试钩子用：和「把剪贴板内容发给」同一条路径，只是不弹确认框
-        void CoopTestSend(AgentRuntime target, bool doPaste)
-        {
-            if (target == null || !Bus.Ready) return;
-            string txt = "";
-            try { if (Clipboard.ContainsText()) txt = Clipboard.GetText(); }
-            catch { }
-            if (txt.Trim().Length == 0) return;
-            string to = Bus.IdOfCfg(target.Cfg);
-            string from = "";
-            for (int i = 0; i < rt.Count; i++)
-                if (rt[i] != target) { from = Bus.IdOfCfg(rt[i].Cfg); break; }
-            string subj = txt.Replace("\r", "").Split('\n')[0];
-            if (subj.Length > 40) subj = subj.Substring(0, 40) + "…";
-            BusMsg m = Bus.Send(from, to, "task", subj, txt, null, "");
-            RefreshUnread();
-            if (doPaste && m != null) PasteInto(target, txt);
-        }
-
-        void PasteLatestTo(AgentRuntime a)
-        {
-            PasteLatestTo(a, false);
-        }
-
-        void PasteLatestTo(AgentRuntime a, bool send)
-        {
-            if (a == null) return;
-            BusMsg m = Bus.LatestUnread(Bus.IdOfCfg(a.Cfg));
-            if (m == null)
-            {
-                MessageBox.Show(this, "收件箱里没有未读消息。", "协同");
-                return;
-            }
-            if (!send) PasteInto(a, m.body);
-            else
-            {
-                List<BusMsg> one = new List<BusMsg>();
-                one.Add(m);
-                lastDeliverAt[Bus.IdOfCfg(a.Cfg)] = DateTime.Now;
-                clickMemo.Remove(ClickMemoKey(a));   // 手动投递：仅清当前窗口缓存，不影响其他 Trae 窗口
-                DeliverBatch(a, one, false);
-            }
-        }
-
-        // 把文本放进目标应用的输入框：切标签 → 抢前台 → 写剪贴板 → Ctrl+V
-        // 默认只粘贴不回车：粘完由人检查再发送；send=true 时粘完直接回车，让它自己的 agent 开始跑
-        void PasteInto(AgentRuntime a, string text)
-        {
-            PasteInto(a, text, 0, false);
-        }
-
-        void PasteInto(AgentRuntime a, string text, bool send)
-        {
-            PasteInto(a, text, 0, send);
-        }
-
-        void PasteInto(AgentRuntime a, string text, int attempt)
-        {
-            PasteInto(a, text, attempt, false);
-        }
-
-        void PasteInto(AgentRuntime a, string text, int attempt, bool send)
-        {
-            if (a == null) return;
-            // 窗口丢了就先找回来：退回到还活着的旧窗口，或认领一个没人管的同类窗口
-            if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd))
-            {
-                a.Prune();
-                IntPtr back = a.AliveFallback();
-                if (back != IntPtr.Zero) a.Hwnd = back;
-                else
-                {
-                    WinInfo w = FindWin(a, true);
-                    if (w != null) { Bind(a, w); if (agent_active(a)) ShowWindow_(a); }
-                }
-            }
-            if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd))
-            {
-                // 第一次找不到窗口就先把它唤起来（Electron 的二次启动会把已有实例的主窗口显示出来），
-                // 2.5 秒后再试一次；还不行才提示，绝不猜着粘。
-                if (attempt == 0)
-                {
-                    Launch(a);
-                    System.Windows.Forms.Timer retry = new System.Windows.Forms.Timer();
-                    retry.Interval = 2500;
-                    retry.Tick += delegate
-                    {
-                        retry.Stop();
-                        retry.Dispose();
-                        PasteInto(a, text, 1, send);
-                    };
-                    retry.Start();
-                    return;
-                }
-                MessageBox.Show(this, "没找到 " + Bus.NameOf(Bus.IdOfCfg(a.Cfg)) +
-                    " 的窗口，正在唤起它的主窗口。\r\n等界面出来后，再点一次「粘到输入框」。", "协同");
-                return;
-            }
-            if (active != a)
-            {
-                AgentRuntime old = active;
-                active = a;
-                bar.ActiveIndex = rt.IndexOf(a);
-                bar.Invalidate();
-                if (old != null) HideWindow(old);
-            }
-            a.Detached = false;
-            ShowWindow_(a);
-            N.AllowSetForegroundWindow(-1);
-            N.SetForegroundWindow(a.Hwnd);
-            Application.DoEvents();
-            System.Threading.Thread.Sleep(600);
-            // 先点一下输入框，让客户端自己的输入框拿到焦点（Electron 的输入框不会自动聚焦，
-            // 焦点还停在宿主时 Ctrl+V 会被宿主吃掉）。
-            // 优先用 UI Automation 精确找到输入框（WorkBuddy 这类欢迎页把输入框放在中间的客户端靠它）；
-            // 拿不到（比如 Trae 没开无障碍树）就退回“内容区底部正中那一块”——对话界面输入框都在那儿。
-            Rectangle box;
-            int cx, cy;
-            bool uia = TryFindInputBox(a.Hwnd, out box, 900);
-            if (uia) { cx = box.Left + box.Width / 2; cy = box.Top + box.Height / 2; }
-            else
-            {
-                Rectangle cr = ContentScreenRect();
-                cx = cr.Left + cr.Width / 2;
-                cy = cr.Top + cr.Height - Px(72);
-            }
-            PasteClick(cx, cy);
-            // 点完再抢一次前台，确保接下来的按键真的落到目标窗口
-            N.SetForegroundWindow(a.Hwnd);
-            System.Threading.Thread.Sleep(250);
-            try { Clipboard.SetText(text == null ? "" : text); }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, "写剪贴板失败：" + ex.Message + "\r\n你可以用「复制到剪贴板」再手动粘贴。", "协同");
-                return;
-            }
-            PasteCtrlV();
-            System.Threading.Thread.Sleep(350);
-            // 能读到输入框内容就核对一下；没粘上时补一次（只补一次，不反复重试）
-            string got = TryReadInputValue(a.Hwnd, 900);
-            string head = (text == null || text.Length == 0) ? "" : text.Substring(0, Math.Min(10, text.Length));
-            bool ok = head.Length == 0 || (got != null && got.IndexOf(head, StringComparison.Ordinal) >= 0);
-            if (!ok && uia && text != null && text.Length > 0)
-            {
-                PasteClick(cx, cy);
-                System.Threading.Thread.Sleep(300);
-                N.keybd_event(0x11, 0, 0, IntPtr.Zero);
-                N.keybd_event(0x41, 0, 0, IntPtr.Zero);
-                System.Threading.Thread.Sleep(40);
-                N.keybd_event(0x41, 0, 2, IntPtr.Zero);
-                N.keybd_event(0x11, 0, 2, IntPtr.Zero);
-                System.Threading.Thread.Sleep(80);
-                N.keybd_event(0x2E, 0, 0, IntPtr.Zero);
-                System.Threading.Thread.Sleep(40);
-                N.keybd_event(0x2E, 0, 2, IntPtr.Zero);
-                System.Threading.Thread.Sleep(200);
-                PasteCtrlV();
-                System.Threading.Thread.Sleep(350);
-                got = TryReadInputValue(a.Hwnd, 900);
-                ok = got != null && got.IndexOf(head, StringComparison.Ordinal) >= 0;
-            }
-            PasteLog("paste -> " + a.Cfg.name + " hwnd=" + a.Hwnd + " uia=" + uia + " click=" + cx + "," + cy +
-                " fgpid=" + N.ForegroundPid() + " ok=" + ok + " send=" + send + " got='" +
-                (got == null ? "" : (got.Length > 30 ? got.Substring(0, 30) : got)).Replace("\r", " ").Replace("\n", " ") + "'");
-
-            // send=true：粘完直接回车，把消息真的发出去（不然对方 agent 永远不知道有事要做）
-            if (send)
-            {
-                if (!ok)
-                {
-                    PasteLog("send skipped: paste not verified");
-                    return;
-                }
-                PasteEnter(false);
-                System.Threading.Thread.Sleep(700);
-                if (uia && text != null && text.Length > 0)
-                {
-                    string after = TryReadInputValue(a.Hwnd, 900);
-                    if (after != null && after.IndexOf(head, StringComparison.Ordinal) >= 0)
-                    {
-                        // 这个客户端的 Enter 只是换行，改用 Ctrl+Enter 发送
-                        PasteEnter(true);
-                        System.Threading.Thread.Sleep(500);
-                        after = ReadInputValue(a.Hwnd);
-                    }
-                    bool sent = after == null || after.IndexOf(head, StringComparison.Ordinal) < 0;
-                    PasteLog("send -> " + a.Cfg.name + " sent=" + sent + " left='" +
-                        (after == null ? "" : (after.Length > 30 ? after.Substring(0, 30) : after)) + "'");
-                }
-                else PasteLog("send -> " + a.Cfg.name + " enter (no uia verify)");
-            }
-        }
-
-        // 回车（ctrl=true 时 Ctrl+Enter）
-        void PasteEnter(bool ctrl)
-        {
-            ReleasePasteModifiers();
-            if (ctrl) N.keybd_event(0x11, 0, 0, IntPtr.Zero);
-            N.keybd_event(0x0D, 0, 0, IntPtr.Zero);
-            System.Threading.Thread.Sleep(40);
-            N.keybd_event(0x0D, 0, 2, IntPtr.Zero);
-            if (ctrl) N.keybd_event(0x11, 0, 2, IntPtr.Zero);
-            ReleasePasteModifiers();
-        }
-
-        void PasteClick(int x, int y)
-        {
-            N.SetCursorPos(x, y);
-            N.mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
-            System.Threading.Thread.Sleep(30);
-            N.mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
-            System.Threading.Thread.Sleep(800);
-        }
-
-        // Ctrl+V（0x11=Ctrl，0x56=V）；keybd_event 比 SendKeys 更少受输入法状态影响
-        void PasteCtrlV()
-        {
-            // 先松开所有修饰键，再执行完整 Ctrl+V，避免上一次 SendKeys 留下卡住的 Ctrl
-            PasteCtrlKey(0x56, 60);
-        }
-
-        // UIA 在宿主进程里可能一卡就是几十秒（Chromium 没开无障碍树），所以放到后台线程里调，
-        // 超时就当没找到、退回几何位置，绝不阻塞界面。
-        bool TryFindInputBox(IntPtr hwnd, out Rectangle rect, int ms)
-        {
-            rect = Rectangle.Empty;
-            Rectangle r = Rectangle.Empty;
-            bool ok = false;
-            try
-            {
-                System.Threading.Thread t = new System.Threading.Thread(delegate() { ok = FindInputBox(hwnd, out r); });
-                t.IsBackground = true;
-                t.Start();
-                if (!t.Join(ms)) return false;
-                rect = r;
-                return ok;
-            }
-            catch { return false; }
-        }
-
-        string TryReadInputValue(IntPtr hwnd, int ms)
-        {
-            string v = "";
-            try
-            {
-                System.Threading.Thread t = new System.Threading.Thread(delegate() { v = ReadInputValue(hwnd); });
-                t.IsBackground = true;
-                t.Start();
-                if (!t.Join(ms)) return "";
-                return v;
-            }
-            catch { return ""; }
-        }
-
-        // 用 UI Automation 找目标窗口里面积最大的可见 Edit 控件（= 输入框）。Chromium 没开无障碍树时会返回 false
-        bool FindInputBox(IntPtr hwnd, out Rectangle rect)
-        {
-            rect = Rectangle.Empty;
-            try
-            {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                if (root == null) return false;
-                Condition c = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
-                AutomationElementCollection els = root.FindAll(TreeScope.Descendants, c);
-                double best = 0;
-                for (int i = 0; i < els.Count; i++)
-                {
-                    AutomationElement e = els[i];
-                    if (e.Current.IsOffscreen) continue;
-                    System.Windows.Rect r = e.Current.BoundingRectangle;
-                    if (r.Width <= 0 || r.Height <= 0) continue;
-                    double area = r.Width * r.Height;
-                    if (area > best)
-                    {
-                        best = area;
-                        rect = new Rectangle((int)r.X, (int)r.Y, (int)r.Width, (int)r.Height);
-                    }
-                }
-                return best > 0;
-            }
-            catch { return false; }
-        }
-
-        // 读取当前焦点控件文本。Win32 能读时不需要 Ctrl+A/C，既不会改变选区，
-        // 也避免某些 Chromium/远程桌面环境对模拟 Ctrl+C 不响应而导致重复粘贴。
-        bool TryReadFocusedText(IntPtr hwnd, out string text)
-        {
-            text = "";
-            try
-            {
-                uint pid;
-                uint tid = N.GetWindowThreadProcessId(hwnd, out pid);
-                N.GUITHREADINFO info = new N.GUITHREADINFO();
-                info.cbSize = Marshal.SizeOf(typeof(N.GUITHREADINFO));
-                if (tid == 0 || !N.GetGUIThreadInfo(tid, ref info) || info.hwndFocus == IntPtr.Zero)
-                    return false;
-                IntPtr focus = info.hwndFocus;
-
-                // 这里不调用 UIA TextPattern：Chromium 的无障碍文本读取曾可能卡住几十秒。
-                // 跨进程使用带超时的 SendMessageTimeout，目标卡死时不能拖死宿主投递线程。
-                IntPtr msgLen;
-                if (N.SendMessageTimeout(focus, N.WM_GETTEXTLENGTH, IntPtr.Zero, null,
-                    N.SMTO_ABORTIFHUNG, 300, out msgLen) == IntPtr.Zero) return false;
-                int len = msgLen.ToInt32();
-                if (len < 0) len = 0;
-                if (len > 0)
-                {
-                    StringBuilder sb = new StringBuilder(len + 2);
-                    IntPtr copied;
-                    if (N.SendMessageTimeout(focus, N.WM_GETTEXT, (IntPtr)(len + 2), sb,
-                        N.SMTO_ABORTIFHUNG, 500, out copied) == IntPtr.Zero) return false;
-                    if (copied.ToInt32() > 0 || sb.Length > 0) { text = sb.ToString(); return true; }
-                    return false;
-                }
-
-                // 空 Edit 也必须返回“读取成功且为空”，不能把“读不到”误当空输入框
-                StringBuilder cls = new StringBuilder(256);
-                if (N.GetClassName(focus, cls, cls.Capacity) > 0 &&
-                    cls.ToString().IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0)
-                    return true;
-                return false;
-            }
-            catch { return false; }
-        }
-
-        // 读输入框当前内容（能读就用来核对粘贴是否真的进去了；读不到返回空）
-        string ReadInputValue(IntPtr hwnd)
-        {
-            try
-            {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                if (root == null) return "";
-                Condition c = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
-                AutomationElementCollection els = root.FindAll(TreeScope.Descendants, c);
-                for (int i = 0; i < els.Count; i++)
-                {
-                    object vp = null;
-                    if (!els[i].TryGetCurrentPattern(ValuePattern.Pattern, out vp)) continue;
-                    try
-                    {
-                        string v = ((ValuePattern)vp).Current.Value;
-                        if (v != null && v.Length > 0) return v;
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            return "";
-        }
-
-        // 粘贴诊断日志（只在 COOPTEST 或 AGENTHUB_PASTELOG=1 时写，平时不落盘）
-        void PasteLog(string s)
-        {
-            if (Environment.GetEnvironmentVariable("AGENTHUB_COOPTEST") == null &&
-                Environment.GetEnvironmentVariable("AGENTHUB_PASTELOG") != "1") return;
-            try
-            {
-                string p = Path.Combine(Application.StartupPath, "paste.log");
-                File.AppendAllText(p, DateTime.Now.ToString("HH:mm:ss ") + s + "\r\n", Encoding.UTF8);
-            }
-            catch { }
-        }
-
         bool agent_active(AgentRuntime a) { return active == a; }
 
         // 进程名：配置里显式写了就用它，否则从 exe 路径里取；都没有就空
@@ -6215,8 +3444,6 @@ namespace AgentHub
         static bool IsTrae(AgentRuntime a)
         {
             if (a == null || a.Cfg == null) return false;
-            // 不依赖可修改的显示名：规范 busId、进程名和真实 exe 任一能确认即可
-            if (Bus.IdOfCfg(a.Cfg) == "trae") return true;
             if (ProcOf(a.Cfg).IndexOf("trae", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             try
             {
@@ -6225,31 +3452,6 @@ namespace AgentHub
                 return Path.GetFileNameWithoutExtension(exe).IndexOf("trae", StringComparison.OrdinalIgnoreCase) >= 0;
             }
             catch { return false; }
-        }
-
-        static string ClickMemoKey(AgentRuntime a)
-        {
-            // 显示名可以随意改；缓存按稳定 busId + 窗口句柄隔离，避免改名后误用旧坐标
-            return Bus.IdOfCfg(a.Cfg) + "@" + a.Hwnd.ToInt64().ToString("X");
-        }
-
-        bool TraeDeliveryReady(AgentRuntime a, bool notify)
-        {
-            if (!IsTrae(a)) return true;
-            bool validWindow = a.Hwnd != IntPtr.Zero && N.IsWindow(a.Hwnd);
-            DockWin current = validWindow ? a.Find(a.Hwnd) : null;
-            if (current != null && ReferenceEquals(a.CalibratedDock, current) &&
-                a.CalibratedBoxX > 0 && a.CalibratedBoxX <= 1 &&
-                a.CalibratedBoxY > 0 && a.CalibratedBoxY <= 1) return true;
-            if (!notify || current == null || ReferenceEquals(a.CalibrationNoticeDock, current)) return false;
-            a.CalibrationNoticeDock = current;
-            MessageBox.Show(this,
-                "为避免把任务写进 IDE，当前 Trae 窗口还没有确认聊天输入框。\r\n\r\n" +
-                "请先在 Trae 里打开 Agent 聊天界面；如果宿主接入了其他窗口，通过右键 Trae 标签 →「这个应用的其他窗口」手动选择。\r\n" +
-                "然后打开「协同」→「校准当前 Trae 聊天输入框」。\r\n\r\n" +
-                "校准前不会粘贴或回车，消息会保留在收件箱。",
-                "Trae 安全投递", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return false;
         }
 
         // exe 自愈：配置里的 exe 为空或已失效（换机器、装到别的目录、版本升级换了路径）时，
@@ -6268,7 +3470,6 @@ namespace AgentHub
             if (!string.Equals(old, found, StringComparison.OrdinalIgnoreCase))
             {
                 try { SaveCfg(); } catch { }
-                PasteLog("resolve exe " + c.name + " -> " + found);
             }
         }
 
@@ -6342,100 +3543,6 @@ namespace AgentHub
             if (active != null && active.Hwnd != IntPtr.Zero) Raise(active.Hwnd);
         }
 
-        void OnCoopClick(object sender, EventArgs e)
-        {
-            Dictionary<string, string> statuses = new Dictionary<string, string>();
-            statuses["trae"] = ConnectorStatus("trae");
-            statuses["doubao"] = ConnectorStatus("doubao");
-            statuses["workbuddy"] = ConnectorStatus("workbuddy");
-
-            CoopCenterPopup popup = new CoopCenterPopup(rt, statuses, cfg.coopEnabled, cfg.autoDeliver, S);
-            popup.CoopChanged += delegate(bool on)
-            {
-                cfg.coopEnabled = on;
-                if (!on) pending.Clear();
-                SaveCfg();
-                RefreshUnread();
-            };
-            popup.AutoDeliverChanged += delegate(bool on)
-            {
-                cfg.autoDeliver = on;
-                if (!on) pending.Clear();
-                SaveCfg();
-            };
-            popup.AgentAutoDeliverChanged += delegate(AgentRuntime a, bool on)
-            {
-                a.Cfg.autoDeliver = on;
-                SaveCfg();
-            };
-            popup.InstallRequested += InstallConnector;
-            popup.ProjectCenterRequested += delegate
-            {
-                using (ProjectCenterForm form = new ProjectCenterForm(cfg.projects, cfg.windowBindings, rt, S, delegate
-                {
-                    SaveCfg();
-                    RefreshUnread();
-                }, workflowEngine, AppPaths.DataDir, CheckProjectDeletion))
-                {
-                    form.ShowDialog(this);
-                }
-            };
-            popup.SelfCheckRequested += CoopSelfCheck;
-            popup.OpenBusRequested += delegate
-            {
-                if (!Bus.Ready) { MessageBox.Show(this, "总线目录当前不可用，请检查写入权限。", "协同中心"); return; }
-                try { Process.Start("explorer.exe", "\"" + Bus.Root + "\""); }
-                catch (Exception ex) { MessageBox.Show(this, "打不开总线目录：" + ex.Message, "协同中心"); }
-            };
-            popup.ShowAt(bar.PointToScreen(new Point(bar.Width - Px(46), bar.Height - Px(4))));
-            popup.Show();
-        }
-
-        static string ConnectorStatus(string id)
-        {
-            if (id == "trae")
-            {
-                try
-                {
-                    string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Trae CN", "User", "mcp.json");
-                    if (!File.Exists(file)) return "MCP · 未配置";
-                    Dictionary<string, object> root = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(file)) as Dictionary<string, object>;
-                    object serversObj;
-                    if (root == null || !root.TryGetValue("mcpServers", out serversObj)) return "MCP · 未配置";
-                    Dictionary<string, object> servers = serversObj as Dictionary<string, object>;
-                    object entryObj;
-                    if (servers == null || !servers.TryGetValue("agenthub", out entryObj)) return "MCP · 未配置";
-                    Dictionary<string, object> entry = entryObj as Dictionary<string, object>;
-                    object commandObj;
-                    string command = entry != null && entry.TryGetValue("command", out commandObj) ? commandObj as string : "";
-                    string expected = Path.Combine(Application.StartupPath, "AgentHubMcp.exe");
-                    return string.Equals(command, expected, StringComparison.OrdinalIgnoreCase) ? "MCP · 已配置" : "MCP · 需要修复";
-                }
-                catch { return "MCP · 读取异常"; }
-            }
-            string skill = id == "doubao"
-                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Doubao", "User Data", "Default", ".doubao", "agent_mode", "workspace", ".user_skills", "agenthub-bus", "SKILL.md")
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".workbuddy", "skills", "agenthub-bus", "SKILL.md");
-            return File.Exists(skill) ? "Skill · 已安装" : "Skill · 未安装";
-        }
-
-        void InstallConnector(string id)
-        {
-            string script = Path.Combine(Application.StartupPath, "install.ps1");
-            if (!File.Exists(script)) { MessageBox.Show(this, "当前目录缺少 install.ps1，无法配置连接器。", "协同中心"); return; }
-            string args = "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\"";
-            if (id == "trae") args += " -SkipSkill";
-            else args += " -SkipTrae -SkillTarget " + (id == "doubao" ? "Doubao" : "WorkBuddy");
-            try
-            {
-                ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", args);
-                psi.WorkingDirectory = Application.StartupPath;
-                psi.UseShellExecute = true;
-                Process.Start(psi);
-            }
-            catch (Exception ex) { MessageBox.Show(this, "启动连接器配置失败：" + ex.Message, "协同中心"); }
-        }
-
         void OnGearClick(object sender, EventArgs e)
         {
             SettingsPopup popup = new SettingsPopup(cfg.autoStart, Path.GetFileName(cfgPath), S);
@@ -6448,7 +3555,7 @@ namespace AgentHub
             popup.AddAgentRequested += delegate { OnAddClick(null, EventArgs.Empty); };
             popup.ExitRequested += delegate { Close(); };
 
-            // 弹层右缘与顶栏按钮区对齐，并自动处理屏幕边缘，避免菜单被裁切
+            // 弹层右缘与触发它的按钮对齐，并自动处理屏幕边缘，避免菜单被裁切
             Point anchor = bar.PointToScreen(new Point(bar.Width - Px(12), Px(48)));
             popup.ShowAt(this, anchor);
         }
@@ -6537,10 +3644,7 @@ namespace AgentHub
             string dir = NewProfileDir(nm);
             AgentCfg c = new AgentCfg();
             c.name = nm;
-            c.busId = a.Cfg.busId;
             c.procName = a.Cfg.procName;
-            // 账号克隆仍属于同一客户端类型，共享原总线邮箱；自动投递允许独立配置
-            c.autoDeliver = a.Cfg.autoDeliver;
             c.exe = a.Cfg.exe;
             c.cls = a.Cfg.cls;
             c.titleLike = "";
@@ -6833,7 +3937,7 @@ namespace AgentHub
             for (int i = 0; i < a.Docks.Count; i++) add(PidOfWin(a.Docks[i].H));
             for (int i = 0; i < a.Mine.Count; i++)
                 if (IsOwnedPid(a.Mine[i])) add(a.Mine[i]);
-            // 宿主重启后 a.Mine 为空；从持久化记录恢复当前标签的进程，不能按共享 busId 误收其他账号
+            // 宿主重启后 a.Mine 为空；从持久化记录恢复当前标签的进程，不能误收其他账号标签的进程
             for (int i = 0; i < cfg.ownedProcesses.Count; i++)
             {
                 OwnedProcessCfg o = cfg.ownedProcesses[i];
@@ -7218,7 +4322,6 @@ namespace AgentHub
             N.RECT r = new N.RECT();
             if (!N.GetWindowRect(a.Hwnd, out r)) return;
             if (r.Left == cr.X && r.Top == cr.Y && r.Right == cr.Right && r.Bottom == cr.Bottom) return;
-            clickMemo.Remove(ClickMemoKey(a)); // 窗口几何变化后，旧屏幕坐标立即失效
             N.SetWindowPos(a.Hwnd, IntPtr.Zero, cr.X, cr.Y, cr.Width, cr.Height,
                 N.SWP_NOZORDER | N.SWP_NOACTIVATE);
         }
@@ -7227,7 +4330,9 @@ namespace AgentHub
         {
             Rectangle cr = ContentScreenRect();
             N.SetWindowPos(h, IntPtr.Zero, cr.X, cr.Y, cr.Width, cr.Height, N.SWP_NOACTIVATE);
-        }        void ShowWindow_(AgentRuntime a)
+        }
+
+        void ShowWindow_(AgentRuntime a)
         {
             if (a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd)) return;
             if (IsMax(a.Hwnd)) N.ShowWindow(a.Hwnd, N.SW_RESTORE);
@@ -7263,26 +4368,11 @@ namespace AgentHub
                     if (v != rt[i].ProcAlive) { rt[i].ProcAlive = v; dirty = true; }
                 }
             }
-            // 每 3 秒扫一次总线未读，刷新标签角标（目录很小，代价可忽略）
-            if ((DateTime.Now - lastBusScan).TotalSeconds >= 3)
+            // 每 3 秒自愈一次 exe 路径：配置里 exe 为空/失效时按进程名找回
+            if ((DateTime.Now - lastExeScan).TotalSeconds >= 3)
             {
-                lastBusScan = DateTime.Now;
-                for (int i = 0; i < rt.Count; i++) ResolveExe(rt[i].Cfg);   // exe 为空/失效时按进程名自愈
-                if (Environment.GetEnvironmentVariable("AGENTHUB_SELFCHECK") == "1")
-                {
-                    Environment.SetEnvironmentVariable("AGENTHUB_SELFCHECK", "0");
-                    try { CoopSelfCheck(); } catch { }
-                }
-                // 测试钩子：AGENTHUB_CALTEST_ONE=标签名 → 启动时跑一次校准（配合 AGENTHUB_CALTEST=1 免弹窗）
-                string calOne = Environment.GetEnvironmentVariable("AGENTHUB_CALTEST_ONE");
-                if (calOne != null && calOne.Length > 0)
-                {
-                    Environment.SetEnvironmentVariable("AGENTHUB_CALTEST_ONE", "");
-                    for (int i = 0; i < rt.Count; i++)
-                        if (string.Equals(rt[i].Cfg.name, calOne, StringComparison.OrdinalIgnoreCase)) { try { CalibrateBox(rt[i]); } catch (Exception ex) { PasteLog("caltest fail " + ex.Message); } break; }
-                }
-                RefreshUnread();
-                if (cfg.coopEnabled && cfg.autoDeliver) CheckPendingDeliver();
+                lastExeScan = DateTime.Now;
+                for (int i = 0; i < rt.Count; i++) ResolveExe(rt[i].Cfg);
             }
             // 当前标签还没接上窗口时，主动去找（含被客户端藏到后台的主窗口）：
             // 客户端关窗只是 hide 掉窗口、进程还在，光靠“找可见窗口”永远接不上，
@@ -7411,9 +4501,11 @@ namespace AgentHub
                 d1 = d1.TrimEnd('\\');
                 d2 = d2.TrimEnd('\\');
                 if (string.Equals(d1, d2, StringComparison.OrdinalIgnoreCase)) return true;
-                // 允许一层子目录：启动器在安装根目录，主程序在 app\ 之类
-                return d1.StartsWith(d2 + "\\", StringComparison.OrdinalIgnoreCase)
-                    || d2.StartsWith(d1 + "\\", StringComparison.OrdinalIgnoreCase);
+                // 允许最多三层子目录：启动器在安装根目录，主程序在 versions\5.12.3\ 这类版本目录下
+                string rel1 = d1.StartsWith(d2 + "\\", StringComparison.OrdinalIgnoreCase) ? d1.Substring(d2.Length + 1) : null;
+                string rel2 = d2.StartsWith(d1 + "\\", StringComparison.OrdinalIgnoreCase) ? d2.Substring(d1.Length + 1) : null;
+                string rel = rel1 ?? rel2;
+                return rel != null && rel.Split('\\').Length <= 3;
             }
             catch { return false; }
         }
@@ -7485,7 +4577,14 @@ namespace AgentHub
         {
             if (pid > 0 && a.Pid == pid) return true;
             string bn = ExeBase(a.Cfg);
-            if (bn.Length > 0 && string.Equals(bn, PidName(pid), StringComparison.OrdinalIgnoreCase)) return true;
+            string pn = PidName(pid);
+            if (bn.Length > 0 && string.Equals(bn, pn, StringComparison.OrdinalIgnoreCase)) return true;
+            // 启动器派生的主程序（WorkBuddy → WorkBuddy-app）也算同一客户端；
+            // 要求前缀后紧跟分隔符，避免把同名前缀的其他程序误认成客户端
+            if (bn.Length >= 4 && pn.Length > bn.Length &&
+                pn.StartsWith(bn, StringComparison.OrdinalIgnoreCase) &&
+                (pn[bn.Length] == '-' || pn[bn.Length] == '.' || pn[bn.Length] == '_'))
+                return true;
             // 手动添加时选到的是启动器：同安装目录下的主程序也算这个 Agent
             return NearExe(a.Cfg, pid);
         }
@@ -7549,29 +4648,64 @@ namespace AgentHub
                             if (rt[k].Detached) continue;
                             if (NearExe(rt[k].Cfg, ip)) { dirHit = true; break; }
                         }
-                        if (!dirHit) return true;
+                        if (!dirHit)
+                        {
+                            return true;
+                        }
                     }
                 }
 
                 // owner 是可见窗口 → 这是对话框/附属窗，不收；
                 // owner 隐藏（有的客户端会挂一个隐藏消息窗当 owner）或已销毁 → 按正常窗口处理
                 IntPtr owner = N.GetOwner(h);
-                if (owner != IntPtr.Zero && owner != Handle && N.IsWindow(owner) && N.IsWindowVisible(owner)) return true;
+                if (owner != IntPtr.Zero && owner != Handle && N.IsWindow(owner) && N.IsWindowVisible(owner))
+                {
+                    return true;
+                }
                 if (owner != IntPtr.Zero && owner != Handle && !N.IsWindow(owner)) N.SetOwner(h, IntPtr.Zero);
 
                 string cls = ClsOf(h);
-                if (IsJunkWindowClass(cls)) return true;
+                if (IsJunkWindowClass(cls))
+                {
+                    return true;
+                }
 
                 N.RECT r = new N.RECT();
                 if (!N.GetWindowRect(h, out r)) return true;
-                if (r.Right - r.Left < minW || r.Bottom - r.Top < minH) return true;
-
-                bool vis = N.IsWindowVisible(h);
-                // 自动扫描只认可见窗口；隐藏/托盘窗口留给点击标签时的 FindWin(allowHidden) 处理
-                if (!vis) return true;
+                if (r.Right - r.Left < minW || r.Bottom - r.Top < minH)
+                {
+                    return true;
+                }
 
                 StringBuilder tb = new StringBuilder(300);
                 N.GetWindowText(h, tb, 300);
+
+                bool vis = N.IsWindowVisible(h);
+                // 自动扫描默认只认可见窗口；隐藏/托盘窗口留给点击标签时的 FindWin(allowHidden) 处理。
+                // 但宿主重启后，上一轮退出时被隐藏的主界面会让 Trae/WorkBuddy 永远绑不上。
+                if (!vis)
+                {
+                    bool mainSized = (r.Right - r.Left) >= minW * 2 && (r.Bottom - r.Top) >= minH * 2;
+                    // 隐藏窗口还必须有标题：豆包等客户端启动时会先建一个无标题的隐藏辅助窗口（全黑），
+                    // 它比真正的主窗口更早出现。不要求标题就会把它当成主界面强行显示出来，
+                    // 盖在之后出现的主窗口上面，表现为“打开就是黑屏”。规则与 FindWin 找回隐藏窗口时一致。
+                    bool titled = tb.Length > 0;
+                    bool knownUnbound = false;
+                    if (mainSized && titled)
+                    {
+                        for (int k = 0; k < rt.Count; k++)
+                        {
+                            AgentRuntime ra = rt[k];
+                            if (ra.Detached) continue;
+                            if (ra.Hwnd != IntPtr.Zero && N.IsWindow(ra.Hwnd)) continue;   // 已绑定窗口的不算
+                            if (BelongsTo(ra, ip)) { knownUnbound = true; break; }
+                        }
+                    }
+                    if (!knownUnbound)
+                    {
+                        return true;
+                    }
+                }
 
                 WinInfo w = new WinInfo();
                 w.H = h;
@@ -7589,14 +4723,26 @@ namespace AgentHub
 
             if (hits.Count == 0) return false;
 
-            // 面积大的优先：没绑定窗口时，同一进程的多个可见窗口里挑最像主界面的那个
-            hits.Sort(delegate(WinInfo x, WinInfo y) { return Area(y).CompareTo(Area(x)); });
+            // 面积大的优先：没绑定窗口时，同一进程的多个可见窗口里挑最像主界面的那个；
+            // 面积相同（豆包/WorkBuddy 会同时暴露一个无标题宿主窗口和一个正常窗口）时有标题的优先
+            hits.Sort(delegate(WinInfo x, WinInfo y)
+            {
+                int c = Area(y).CompareTo(Area(x));
+                if (c != 0) return c;
+                bool xt = !string.IsNullOrEmpty(x.Title);
+                bool yt = !string.IsNullOrEmpty(y.Title);
+                if (xt == yt) return 0;
+                return xt ? -1 : 1;
+            });
 
             for (int i = 0; i < hits.Count; i++)
             {
                 WinInfo w = hits[i];
                 AgentRuntime a = FindOwner(w);
-                if (a == null || a.Detached) continue;
+                if (a == null || a.Detached)
+                {
+                    continue;
+                }
                 if (a.Find(w.H) != null) continue;
                 // 登记并判断是否首次见到：顶替只认“刚开出来的新窗口”，
                 // 避免宿主重启恢复时，早已存在的旧大窗口把刚接管的界面又顶掉
@@ -7609,7 +4755,14 @@ namespace AgentHub
                     // 未绑定：不再要求窗口类名必须是 Chrome_WidgetWin。
                     // Tauri / WebView2 / WinForms 等非 Chromium 客户端也能接进来，
                     // 托盘、IME、崩溃上报等辅助窗口已在 IsJunkWindowClass 里排掉。
-                    if (w.Tool) continue;
+                    if (w.Tool)
+                    {
+                        // 新版 Electron 客户端（如 WorkBuddy 5.12）主窗口带 WS_EX_TOOLWINDOW，
+                        // 未绑定时只放行主界面级尺寸的 Tool 窗口，避免把托盘/浮层收进来。
+                        bool mainSizedTool = (w.Rect.Right - w.Rect.Left) >= minW * 2 &&
+                                             (w.Rect.Bottom - w.Rect.Top) >= minH * 2;
+                        if (!mainSizedTool) continue;
+                    }
                 }
                 else
                 {
@@ -7723,7 +4876,9 @@ namespace AgentHub
             N.SetWindowPos(w.H, IntPtr.Zero, cr.X, cr.Y, cr.Width, cr.Height,
                 N.SWP_NOZORDER | N.SWP_NOACTIVATE);
 
-            if (visible)
+            // 隐藏窗口也必须设为主窗口：宿主重启后客户端窗口往往还处于“被隐藏”状态，
+            // 如果只在 visible 时赋值，a.Hwnd 会一直是 0，点标签时就没有窗口可以接回。
+            if (visible || a.Hwnd == IntPtr.Zero || !N.IsWindow(a.Hwnd))
             {
                 IntPtr old = a.Hwnd;
                 a.Hwnd = w.H;
@@ -7732,7 +4887,7 @@ namespace AgentHub
                     if (old != IntPtr.Zero && old != w.H && N.IsWindow(old)) N.ShowWindow(old, N.SW_HIDE);
                     ShowWindow_(a);
                 }
-                else
+                else if (visible)
                 {
                     N.ShowWindow(w.H, N.SW_HIDE);
                 }
@@ -7742,19 +4897,17 @@ namespace AgentHub
 
         void OnHostResize(object sender, EventArgs e)
         {
+            LayoutChrome();
             if (active == null) return;
             if (active.Hwnd == IntPtr.Zero || !N.IsWindow(active.Hwnd)) return;
             if (WindowState == FormWindowState.Minimized)
             {
                 N.ShowWindow(active.Hwnd, N.SW_HIDE);
             }
-            else
+            else if (!active.Detached)
             {
-                if (!active.Detached)
-                {
-                    N.ShowWindow(active.Hwnd, N.SW_SHOWNOACTIVATE);
-                    Sync(active);
-                }
+                N.ShowWindow(active.Hwnd, N.SW_SHOWNOACTIVATE);
+                Sync(active);
             }
         }
 
@@ -7783,8 +4936,6 @@ namespace AgentHub
         // ------------------------------------------------ 关闭
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (workflowEngine != null) workflowEngine.Stop();
-            CommandStepRunner.KillAllOwnProcesses();
             SaveCfg();
             List<int> killWait = new List<int>();
 
@@ -7938,7 +5089,6 @@ namespace AgentHub
             long ticks = ProcStartTicks(pid);
             if (ticks == 0) return;
             string exe = N.ExeOfPid(pid);
-            string bid = a != null ? Bus.IdOfCfg(a.Cfg) : "";
             string ownerCfgId = a != null && a.Cfg != null ? (a.Cfg.id ?? "") : "";
             bool changed = false;
             bool foundCurrent = false;
@@ -7950,7 +5100,6 @@ namespace AgentHub
                 {
                     foundCurrent = true;
                     if (string.IsNullOrEmpty(o.exe) && exe.Length > 0) { o.exe = exe; changed = true; }
-                    if (string.IsNullOrEmpty(o.busId) && bid.Length > 0) { o.busId = bid; changed = true; }
                     if (string.IsNullOrEmpty(o.ownerCfgId) && ownerCfgId.Length > 0)
                     { o.ownerCfgId = ownerCfgId; changed = true; }
                 }
@@ -7960,7 +5109,7 @@ namespace AgentHub
             {
                 cfg.ownedProcesses.Add(new OwnedProcessCfg
                 {
-                    pid = pid, startedUtcTicks = ticks, exe = exe, busId = bid, ownerCfgId = ownerCfgId
+                    pid = pid, startedUtcTicks = ticks, exe = exe, ownerCfgId = ownerCfgId
                 });
                 changed = true;
             }
@@ -7999,7 +5148,7 @@ namespace AgentHub
                 for (int i = 0; i < cfg.ownedProcesses.Count; i++)
                 {
                     OwnedProcessCfg o = cfg.ownedProcesses[i];
-                    if (o.busId == Bus.IdOfCfg(a.Cfg) && !string.IsNullOrEmpty(o.exe))
+                    if (o.ownerCfgId == a.Cfg.id && !string.IsNullOrEmpty(o.exe))
                     { baseExe = o.exe; break; }
                 }
             }

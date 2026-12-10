@@ -1,5 +1,5 @@
 {"agents":[
-{"id":"5bc04c3d","busId":"doubao","name":"Doubao","exe":"","procName":"Doubao","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}],"boxX":0.5,"boxY":0.905,"autoDeliver":false},
-{"id":"0a93e3cf","busId":"trae","name":"Trae CN","exe":"","procName":"Trae CN","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}],"boxX":0.36,"boxY":0.915,"autoDeliver":false},
-{"id":"ec0dcaf5","busId":"workbuddy","name":"WorkBuddy","exe":"","procName":"WorkBuddy","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}],"boxX":0.61,"boxY":0.84,"autoDeliver":false}
-],"win":{"has":false,"x":0,"y":0,"w":0,"h":0},"active":"","autoStart":false,"coopEnabled":true,"autoDeliver":false,"ownedProcesses":[],"projects":[],"windowBindings":[]}
+{"id":"5bc04c3d","name":"Doubao","exe":"","procName":"Doubao","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}]},
+{"id":"0a93e3cf","name":"Trae CN","exe":"","procName":"Trae CN","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}]},
+{"id":"ec0dcaf5","name":"WorkBuddy","exe":"","procName":"WorkBuddy","args":"","cls":"Chrome_WidgetWin_1","titleLike":"","knownCls":["Chrome_WidgetWin_1"],"accounts":[{"name":"默认账号","dir":""}]}
+],"win":{"has":false,"x":0,"y":0,"w":0,"h":0},"active":"","autoStart":false,"ownedProcesses":[]}

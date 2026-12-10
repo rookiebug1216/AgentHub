@@ -1,6 +1,7 @@
 # 运行时状态：不提交
 agents.json
 bus/
+master/
 profiles/
 wb-archive/
 runs/
@@ -30,9 +31,3 @@ desktop.ini
 
 # 发布压缩包通过 Release 分发，不把二进制 ZIP 提交到源码仓库
 /AgentHub-v*-win-x64.zip
-
-# build.ps1 复制到根目录的运行库副本；lib/ 下的入库依赖不受影响
-/YamlDotNet.dll
-/Cronos.dll
-/YamlDotNet-LICENSE.txt
-/Cronos-LICENSE.txt
